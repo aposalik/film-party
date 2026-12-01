@@ -10,3 +10,6 @@ build/
 .flutter-plugins*
 .swiftpm/
 DerivedData/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
