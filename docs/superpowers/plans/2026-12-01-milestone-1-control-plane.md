@@ -6,7 +6,7 @@
 
 **Architecture:** npm workspaces içinde `protocol` paketi ile Fastify backend ayrılır. HTTP oda lifecycle'ını, WebSocket ise authentication sonrasında signaling/chat/playback event'lerini taşır; oda verisi MVP'de TTL kontrollü memory store'da tutulur.
 
-**Tech Stack:** Node.js 26, TypeScript 7.0.2, Fastify 5.12.8, `@fastify/websocket` 11.3.7, Zod 4.6.7, Vitest 5.1.2, `ws` 8.23.1, npm workspaces.
+**Tech Stack:** Node.js 22 (engine floor `>=22.12.0`), TypeScript 7.0.2, Fastify 5.12.8, `@fastify/websocket` 11.3.7, Zod 4.6.7, Vitest 5.1.2, `ws` 8.23.1, npm workspaces.
 
 ---
 
@@ -23,6 +23,7 @@ watch-together/
 ├── packages/protocol/
 │   ├── package.json
 │   ├── tsconfig.json
+│   ├── tsconfig.test.json
 │   ├── src/index.ts                     # public exports
 │   ├── src/room.ts                      # room/playback schemas and types
 │   ├── src/messages.ts                  # client/server wire-message schemas
@@ -30,6 +31,7 @@ watch-together/
 └── apps/backend/
     ├── package.json
     ├── tsconfig.json
+    ├── tsconfig.test.json
     ├── src/app.ts                       # Fastify composition root
     ├── src/server.ts                    # process entrypoint
     ├── src/config.ts                    # validated runtime config
@@ -55,8 +57,10 @@ watch-together/
 - Create: `tsconfig.base.json`
 - Create: `packages/protocol/package.json`
 - Create: `packages/protocol/tsconfig.json`
+- Create: `packages/protocol/tsconfig.test.json`
 - Create: `apps/backend/package.json`
 - Create: `apps/backend/tsconfig.json`
+- Create: `apps/backend/tsconfig.test.json`
 - Modify: `.gitignore`
 
 - [ ] **Step 1: Create the root workspace configuration**
@@ -75,7 +79,7 @@ watch-together/
     "dev:backend": "npm run build -w @watch-together/protocol && npm run dev -w @watch-together/backend"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "22.20.7",
     "@types/ws": "8.18.2",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
@@ -89,6 +93,7 @@ watch-together/
 {
   "compilerOptions": {
     "target": "ES2024",
+    "lib": ["ES2024"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
@@ -114,7 +119,7 @@ watch-together/
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.test.json",
     "test": "vitest run"
   },
   "dependencies": { "zod": "4.6.7" }
@@ -130,7 +135,7 @@ watch-together/
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.test.json",
     "test": "vitest run",
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js"
@@ -146,11 +151,33 @@ watch-together/
 ```
 
 ```json
-// packages/protocol/tsconfig.json and apps/backend/tsconfig.json
+// packages/protocol/tsconfig.json
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "types": [] },
   "include": ["src/**/*.ts"]
+}
+```
+
+```json
+// apps/backend/tsconfig.json
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "types": ["node"] },
+  "include": ["src/**/*.ts"]
+}
+```
+
+```json
+// packages/protocol/tsconfig.test.json and apps/backend/tsconfig.test.json
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "declaration": false
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }
 ```
 
