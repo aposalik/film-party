@@ -13,6 +13,8 @@ const envelopeShape = {
 
 export const SdpSchema = z.string().min(1).max(1_000_000);
 export const SdpMidSchema = z.string().max(256).nullable();
+export const ProtocolErrorCodeSchema = z.string().min(1).max(64);
+export const ProtocolErrorMessageSchema = z.string().min(1).max(4_096);
 export const ChatTextSchema = z
   .string()
   .max(1_000)
@@ -166,8 +168,8 @@ const serverMessages = [
       type: z.literal('error.protocol'),
       payload: z
         .object({
-          code: z.string(),
-          message: z.string(),
+          code: ProtocolErrorCodeSchema,
+          message: ProtocolErrorMessageSchema,
           currentState: PlaybackStateSchema.optional(),
         })
         .strict(),

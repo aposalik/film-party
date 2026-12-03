@@ -254,6 +254,48 @@ describe('ServerMessageSchema', () => {
     ).toThrow();
   });
 
+  it('accepts protocol error fields at their exact maximum lengths', () => {
+    expect(
+      ServerMessageSchema.parse({
+        ...base,
+        type: 'error.protocol',
+        payload: { code: 'c'.repeat(64), message: 'm'.repeat(4_096) },
+      }),
+    ).toBeDefined();
+  });
+
+  it.each([
+    ['code', '', 'c'.repeat(65)],
+    ['message', '', 'm'.repeat(4_097)],
+  ] as const)('rejects empty and oversized protocol error %s', (field, empty, oversized) => {
+    const payload = { code: 'INVALID_MESSAGE', message: 'Invalid message' };
+
+    expect(() =>
+      ServerMessageSchema.parse({
+        ...base,
+        type: 'error.protocol',
+        payload: { ...payload, [field]: empty },
+      }),
+    ).toThrow();
+    expect(() =>
+      ServerMessageSchema.parse({
+        ...base,
+        type: 'error.protocol',
+        payload: { ...payload, [field]: oversized },
+      }),
+    ).toThrow();
+  });
+
+  it('rejects unknown protocol error fields', () => {
+    expect(() =>
+      ServerMessageSchema.parse({
+        ...base,
+        type: 'error.protocol',
+        payload: { code: 'INVALID_MESSAGE', message: 'Invalid message', unexpected: true },
+      }),
+    ).toThrow();
+  });
+
   it('uses the same chat trimming and raw-length bounds', () => {
     const message = {
       ...base,

@@ -272,6 +272,7 @@ Add regression and boundary coverage for:
 - raw chat input longer than 1,000 characters before trimming, whitespace-only chat, and the exact 1,000/1,001 boundaries in both directions;
 - nonempty/max-1,000,000 SDP on client and server offer/answer messages;
 - max-256 nullable `sdpMid`, candidate length 1..16,384, and nullable nonnegative integer line indexes in both ICE directions;
+- protocol error code length 1..64 and message length 1..4,096, including exact-max, max+1, empty, and unknown-field cases;
 - unknown top-level and nested fields on strict messages;
 - TypeScript-checked `PlaybackCommand` invariants using `satisfies`, `expectTypeOf`, and `@ts-expect-error`: seek requires a target while play/pause reject it.
 
@@ -340,6 +341,8 @@ const message = <T extends string, S extends z.ZodType>(type: T, payload: S) =>
 
 export const SdpSchema = z.string().min(1).max(1_000_000);
 export const SdpMidSchema = z.string().max(256).nullable();
+export const ProtocolErrorCodeSchema = z.string().min(1).max(64);
+export const ProtocolErrorMessageSchema = z.string().min(1).max(4_096);
 export const ChatTextSchema = z
   .string()
   .max(1_000)
@@ -373,7 +376,11 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   message('playback.state', PlaybackStateSchema),
   message('chat.message', z.object({ messageId: z.uuid(), from: ActorRoleSchema, text: ChatTextSchema, createdAt: z.iso.datetime() }).strict()),
   message('room.ended', z.object({ reason: z.enum(['host-ended', 'expired', 'server-restart']) }).strict()),
-  message('error.protocol', z.object({ code: z.string(), message: z.string(), currentState: PlaybackStateSchema.optional() }).strict()),
+  message('error.protocol', z.object({
+    code: ProtocolErrorCodeSchema,
+    message: ProtocolErrorMessageSchema,
+    currentState: PlaybackStateSchema.optional(),
+  }).strict()),
 ]);
 
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
