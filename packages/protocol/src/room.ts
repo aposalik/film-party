@@ -29,29 +29,20 @@ export const PlaybackStateSchema = z
   .strict();
 export type PlaybackState = z.infer<typeof PlaybackStateSchema>;
 
-export const PlaybackCommandSchema = z
-  .object({
-    commandId: z.uuid(),
-    baseRevision: z.number().int().nonnegative(),
-    action: z.enum(['play', 'pause', 'seek']),
-    targetPositionMs: z.number().int().nonnegative().optional(),
-  })
-  .strict()
-  .superRefine((command, context) => {
-    if (command.action === 'seek' && command.targetPositionMs === undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['targetPositionMs'],
-        message: 'seek commands require targetPositionMs',
-      });
-    }
+const playbackCommandShape = {
+  commandId: z.uuid(),
+  baseRevision: z.number().int().nonnegative(),
+};
 
-    if (command.action !== 'seek' && command.targetPositionMs !== undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['targetPositionMs'],
-        message: 'only seek commands may include targetPositionMs',
-      });
-    }
-  });
+export const PlaybackCommandSchema = z.discriminatedUnion('action', [
+  z.object({ ...playbackCommandShape, action: z.literal('play') }).strict(),
+  z.object({ ...playbackCommandShape, action: z.literal('pause') }).strict(),
+  z
+    .object({
+      ...playbackCommandShape,
+      action: z.literal('seek'),
+      targetPositionMs: z.number().int().nonnegative(),
+    })
+    .strict(),
+]);
 export type PlaybackCommand = z.infer<typeof PlaybackCommandSchema>;

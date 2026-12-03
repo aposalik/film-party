@@ -11,10 +11,18 @@ const envelopeShape = {
   sentAt: z.iso.datetime(),
 };
 
+export const SdpSchema = z.string().min(1).max(1_000_000);
+export const SdpMidSchema = z.string().max(256).nullable();
+export const ChatTextSchema = z
+  .string()
+  .max(1_000)
+  .transform((text) => text.trim())
+  .pipe(z.string().min(1).max(1_000));
+
 const IceCandidateSchema = z
   .object({
     candidate: z.string().min(1).max(16_384),
-    sdpMid: z.string().nullable(),
+    sdpMid: SdpMidSchema,
     sdpMLineIndex: z.number().int().nonnegative().nullable(),
   })
   .strict();
@@ -38,14 +46,14 @@ const clientMessages = [
     .object({
       ...envelopeShape,
       type: z.literal('signal.offer'),
-      payload: z.object({ sdp: z.string().min(1).max(1_000_000) }).strict(),
+      payload: z.object({ sdp: SdpSchema }).strict(),
     })
     .strict(),
   z
     .object({
       ...envelopeShape,
       type: z.literal('signal.answer'),
-      payload: z.object({ sdp: z.string().min(1).max(1_000_000) }).strict(),
+      payload: z.object({ sdp: SdpSchema }).strict(),
     })
     .strict(),
   z
@@ -73,7 +81,7 @@ const clientMessages = [
     .object({
       ...envelopeShape,
       type: z.literal('chat.send'),
-      payload: z.object({ text: z.string().trim().min(1).max(1_000) }).strict(),
+      payload: z.object({ text: ChatTextSchema }).strict(),
     })
     .strict(),
 ] as const;
@@ -100,14 +108,14 @@ const serverMessages = [
     .object({
       ...envelopeShape,
       type: z.literal('signal.offer'),
-      payload: z.object({ from: ActorRoleSchema, sdp: z.string() }).strict(),
+      payload: z.object({ from: ActorRoleSchema, sdp: SdpSchema }).strict(),
     })
     .strict(),
   z
     .object({
       ...envelopeShape,
       type: z.literal('signal.answer'),
-      payload: z.object({ from: ActorRoleSchema, sdp: z.string() }).strict(),
+      payload: z.object({ from: ActorRoleSchema, sdp: SdpSchema }).strict(),
     })
     .strict(),
   z
@@ -139,7 +147,7 @@ const serverMessages = [
         .object({
           messageId: z.uuid(),
           from: ActorRoleSchema,
-          text: z.string(),
+          text: ChatTextSchema,
           createdAt: z.iso.datetime(),
         })
         .strict(),

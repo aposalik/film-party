@@ -267,6 +267,14 @@ describe('protocol contracts', () => {
 });
 ```
 
+Add regression and boundary coverage for:
+
+- raw chat input longer than 1,000 characters before trimming, whitespace-only chat, and the exact 1,000/1,001 boundaries in both directions;
+- nonempty/max-1,000,000 SDP on client and server offer/answer messages;
+- max-256 nullable `sdpMid`, candidate length 1..16,384, and nullable nonnegative integer line indexes in both ICE directions;
+- unknown top-level and nested fields on strict messages;
+- TypeScript-checked `PlaybackCommand` invariants using `satisfies`, `expectTypeOf`, and `@ts-expect-error`: seek requires a target while play/pause reject it.
+
 - [ ] **Step 2: Run the tests and confirm the expected failure**
 
 Run: `npm test -w @watch-together/protocol`
@@ -292,22 +300,23 @@ export const PlaybackStateSchema = z.object({
   sourceKind: SourceKindSchema.nullable(),
   positionMs: z.number().int().nonnegative(),
   durationMs: z.number().int().positive().nullable(),
-  updatedAt: z.string().datetime(),
-});
+  updatedAt: z.iso.datetime(),
+}).strict();
 
-export const PlaybackCommandSchema = z.object({
-  commandId: z.string().uuid(),
+const playbackCommandShape = {
+  commandId: z.uuid(),
   baseRevision: z.number().int().nonnegative(),
-  action: z.enum(['play', 'pause', 'seek']),
-  targetPositionMs: z.number().int().nonnegative().optional(),
-}).superRefine((value, context) => {
-  if (value.action === 'seek' && value.targetPositionMs === undefined) {
-    context.addIssue({ code: 'custom', path: ['targetPositionMs'], message: 'seek requires targetPositionMs' });
-  }
-  if (value.action !== 'seek' && value.targetPositionMs !== undefined) {
-    context.addIssue({ code: 'custom', path: ['targetPositionMs'], message: 'targetPositionMs is only valid for seek' });
-  }
-});
+};
+
+export const PlaybackCommandSchema = z.discriminatedUnion('action', [
+  z.object({ ...playbackCommandShape, action: z.literal('play') }).strict(),
+  z.object({ ...playbackCommandShape, action: z.literal('pause') }).strict(),
+  z.object({
+    ...playbackCommandShape,
+    action: z.literal('seek'),
+    targetPositionMs: z.number().int().nonnegative(),
+  }).strict(),
+]);
 
 export type ActorRole = z.infer<typeof ActorRoleSchema>;
 export type PlaybackState = z.infer<typeof PlaybackStateSchema>;
@@ -323,40 +332,48 @@ import { ActorRoleSchema, PlaybackCommandSchema, PlaybackStateSchema } from './r
 
 const Base = {
   protocolVersion: z.literal(1),
-  eventId: z.string().uuid(),
-  sentAt: z.string().datetime(),
+  eventId: z.uuid(),
+  sentAt: z.iso.datetime(),
 };
 const message = <T extends string, S extends z.ZodType>(type: T, payload: S) =>
-  z.object({ ...Base, type: z.literal(type), payload });
+  z.object({ ...Base, type: z.literal(type), payload }).strict();
+
+export const SdpSchema = z.string().min(1).max(1_000_000);
+export const SdpMidSchema = z.string().max(256).nullable();
+export const ChatTextSchema = z
+  .string()
+  .max(1_000)
+  .transform((text) => text.trim())
+  .pipe(z.string().min(1).max(1_000));
 
 const IceCandidateSchema = z.object({
   candidate: z.string().min(1).max(16_384),
-  sdpMid: z.string().nullable(),
+  sdpMid: SdpMidSchema,
   sdpMLineIndex: z.number().int().nonnegative().nullable(),
-});
+}).strict();
 
 export const ClientMessageSchema = z.discriminatedUnion('type', [
-  message('session.authenticate', z.object({ token: z.string().min(32).max(256) })),
-  message('presence.ready', z.object({ ready: z.boolean() })),
-  message('signal.offer', z.object({ sdp: z.string().min(1).max(1_000_000) })),
-  message('signal.answer', z.object({ sdp: z.string().min(1).max(1_000_000) })),
+  message('session.authenticate', z.object({ token: z.string().min(32).max(256) }).strict()),
+  message('presence.ready', z.object({ ready: z.boolean() }).strict()),
+  message('signal.offer', z.object({ sdp: SdpSchema }).strict()),
+  message('signal.answer', z.object({ sdp: SdpSchema }).strict()),
   message('signal.ice', IceCandidateSchema),
   message('playback.command', PlaybackCommandSchema),
   message('playback.state', PlaybackStateSchema),
-  message('chat.send', z.object({ text: z.string().trim().min(1).max(1_000) })),
+  message('chat.send', z.object({ text: ChatTextSchema }).strict()),
 ]);
 
 export const ServerMessageSchema = z.discriminatedUnion('type', [
-  message('session.authenticated', z.object({ actorId: z.string().uuid(), role: ActorRoleSchema })),
-  message('presence.snapshot', z.object({ hostConnected: z.boolean(), viewerConnected: z.boolean() })),
-  message('signal.offer', z.object({ from: ActorRoleSchema, sdp: z.string() })),
-  message('signal.answer', z.object({ from: ActorRoleSchema, sdp: z.string() })),
-  message('signal.ice', z.object({ from: ActorRoleSchema, ...IceCandidateSchema.shape })),
-  message('playback.command', z.object({ from: ActorRoleSchema, command: PlaybackCommandSchema })),
+  message('session.authenticated', z.object({ actorId: z.uuid(), role: ActorRoleSchema }).strict()),
+  message('presence.snapshot', z.object({ hostConnected: z.boolean(), viewerConnected: z.boolean() }).strict()),
+  message('signal.offer', z.object({ from: ActorRoleSchema, sdp: SdpSchema }).strict()),
+  message('signal.answer', z.object({ from: ActorRoleSchema, sdp: SdpSchema }).strict()),
+  message('signal.ice', z.object({ from: ActorRoleSchema, ...IceCandidateSchema.shape }).strict()),
+  message('playback.command', z.object({ from: ActorRoleSchema, command: PlaybackCommandSchema }).strict()),
   message('playback.state', PlaybackStateSchema),
-  message('chat.message', z.object({ messageId: z.string().uuid(), from: ActorRoleSchema, text: z.string(), createdAt: z.string().datetime() })),
-  message('room.ended', z.object({ reason: z.enum(['host-ended', 'expired', 'server-restart']) })),
-  message('error.protocol', z.object({ code: z.string(), message: z.string(), currentState: PlaybackStateSchema.optional() })),
+  message('chat.message', z.object({ messageId: z.uuid(), from: ActorRoleSchema, text: ChatTextSchema, createdAt: z.iso.datetime() }).strict()),
+  message('room.ended', z.object({ reason: z.enum(['host-ended', 'expired', 'server-restart']) }).strict()),
+  message('error.protocol', z.object({ code: z.string(), message: z.string(), currentState: PlaybackStateSchema.optional() }).strict()),
 ]);
 
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
@@ -379,7 +396,7 @@ git add packages/protocol
 git commit -m "feat(protocol): define control plane contracts"
 ```
 
-Expected: three protocol tests PASS; TypeScript exits `0`.
+Expected: all protocol regression/boundary tests PASS; TypeScript exits `0`.
 
 ## Task 3: Implement secure room lifecycle domain
 
