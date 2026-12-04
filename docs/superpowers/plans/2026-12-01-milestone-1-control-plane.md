@@ -901,11 +901,15 @@ git commit -m "fix(backend): bound socket message queues"
 ## Task 6: Relay signaling/chat and enforce authoritative playback
 
 **Files:**
+- Modify: `apps/backend/src/app.ts`
+- Create: `apps/backend/src/realtime/realtime-guard.ts`
 - Modify: `apps/backend/src/realtime/room-socket.ts`
 - Modify: `apps/backend/src/rooms/room-types.ts`
 - Modify: `apps/backend/src/rooms/room-store.ts`
 - Modify: `apps/backend/src/rooms/in-memory-room-store.ts`
 - Modify: `apps/backend/src/rooms/room-service.ts`
+- Modify: `apps/backend/test/helpers/test-app.ts`
+- Create: `apps/backend/test/realtime-guard.test.ts`
 - Modify: `apps/backend/test/room-service.test.ts`
 - Modify: `apps/backend/test/room-socket.test.ts`
 - Create: `apps/backend/test/control-plane.e2e.test.ts`
@@ -985,7 +989,26 @@ For `playback.state`:
 
 Tests cover forbidden roles and unchanged domain state, duplicate/stale command rejection without host relay, same/skipped host revisions without broadcast, pre-acceptance host absence and same-ID retry after reconnect, and post-acceptance relay failure with consumed-ID behavior.
 
-- [x] **Step 5: Verify Task 6 without starting Task 7**
+- [x] **Step 5: Add shared realtime admission and sustained token buckets**
+
+Create one `RealtimeGuard` in `buildApp()` and inject it into `roomSocketRoutes`. Connection admission synchronously tracks upgraded sockets globally and by Fastify's direct `request.ip` without enabling `trustProxy`. Defaults admit at most 1,000 global and 32 per IP; identity-safe, idempotent release runs on every accepted socket disposal path.
+
+Before JSON parsing or promise-queue enqueue, coherently check/debit per-socket, shared per-room, and global message/raw-byte token buckets. Refill from an injected millisecond clock; never retain unbounded timestamp histories. A failed multi-scope check consumes no scope's tokens. Room state is capped at the global connection bound, rejects new room state at capacity, and is removed when the last associated socket disconnects; socket state remains in `WeakMap`s.
+
+Production defaults intentionally allow a maximum-size SDP plus control/ICE headroom:
+
+- Per socket: 256 frames / 6.5 MiB burst, refilling 64 frames / 1.5 MiB per second.
+- Per room: 384 frames / 10 MiB burst across host and viewer.
+- Global: 4,096 frames / 128 MiB burst across rooms.
+- Signaling: 128 messages / 4.5 MiB burst per socket, allowing at least 64 ICE candidates plus SDP.
+- Chat: 20-message burst with 2 messages per second refill.
+- Playback: 60-message burst with 10 messages per second refill.
+
+Authenticated limit rejection best-effort sends schema-validated `RATE_LIMITED`, then closes generically with 4408. Pre-authentication rejection closes without response amplification. Existing 16-frame/2.2-MiB pending queue, finite WebSocket `maxPayload`, and outbound backpressure remain independent protections.
+
+Tests inject low limits and a mutable clock to prove sequential post-drain limiting, refill, per-room aggregation, global cross-room enforcement, per-IP/global admission and reusable release, all type-specific buckets, default ICE headroom, coherent debit, and bounded cleanup. Relay-negative tests spy on the shared `ConnectionRegistry` and filter exact message types/targets after the handler response, eliminating event-loop timing assumptions. The E2E queue uses ordered `presence.ready` barriers before asserting that signaling and viewer commands were delivered exclusively to their intended peer.
+
+- [x] **Step 6: Verify Task 6 without starting Task 7**
 
 ```bash
 npm test -w @watch-together/backend -- control-plane.e2e.test.ts
@@ -999,7 +1022,7 @@ git diff --check
 Inspect the diff for absence of room DELETE routes, health endpoints, sweep intervals, retention schedulers, deployment code, and client implementation. Commit only Task 6 as:
 
 ```bash
-git commit -m "feat(backend): relay signaling chat and playback"
+git commit -m "fix(backend): rate limit realtime relays"
 ```
 
 ## Task 7: Add lifecycle cleanup, health endpoint, and operator documentation

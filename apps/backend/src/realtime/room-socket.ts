@@ -11,6 +11,7 @@ import { WebSocket } from 'ws';
 import { RoomDomainError } from '../rooms/room-errors.js';
 import type { RoomService } from '../rooms/room-service.js';
 import type { ConnectionRegistry } from './connection-registry.js';
+import type { RealtimeGuard } from './realtime-guard.js';
 
 export const DEFAULT_SOCKET_AUTH_TIMEOUT_MS = 5_000;
 /** Includes the frame currently being processed and all queued frames. */
@@ -27,6 +28,7 @@ type ServerMessageInput = ServerMessage extends infer Message
 interface RoomSocketOptions {
   roomService: RoomService;
   registry: ConnectionRegistry;
+  guard: RealtimeGuard;
   now: () => Date;
   authTimeoutMs: number;
 }
@@ -78,6 +80,12 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
     { websocket: true },
     (socket, request) => {
       const { roomId } = request.params;
+      const connectionIp = request.ip;
+      if (!options.guard.claimConnection(connectionIp, socket)) {
+        closeSafely(socket, 4408, 'Rate limited');
+        return;
+      }
+
       let actor: { role: ActorRole } | undefined;
       let authTimer: ReturnType<typeof setTimeout> | undefined;
       let messageQueue = Promise.resolve();
@@ -107,6 +115,7 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         if (disposed) return;
         disposed = true;
         clearAuthTimer();
+        options.guard.releaseConnection(connectionIp, socket);
         if (actor && options.registry.release(roomId, actor.role, socket)) {
           broadcastPresence();
         }
@@ -123,7 +132,8 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
           | 'HOST_UNAVAILABLE'
           | 'DUPLICATE'
           | 'STALE_REVISION'
-          | 'INVALID_REVISION',
+          | 'INVALID_REVISION'
+          | 'RATE_LIMITED',
         currentState?: PlaybackState,
       ) => {
         const messages = {
@@ -136,6 +146,7 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
           DUPLICATE: 'Command already processed',
           STALE_REVISION: 'Playback revision is stale',
           INVALID_REVISION: 'Playback revision is invalid',
+          RATE_LIMITED: 'Rate limit exceeded',
         } as const;
         options.registry.send(
           socket,
@@ -179,7 +190,11 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
       }, options.authTimeoutMs);
       authTimer.unref();
 
-      const handleMessage = async (data: WebSocket.RawData, isBinary: boolean): Promise<void> => {
+      const handleMessage = async (
+        data: WebSocket.RawData,
+        isBinary: boolean,
+        frameBytes: number,
+      ): Promise<void> => {
         if (disposed) return;
         let decoded: unknown;
         if (!isBinary) {
@@ -243,6 +258,12 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
             return;
           }
           broadcastPresence();
+          return;
+        }
+
+        if (!options.guard.allowAuthenticated(socket, parsed.data.type, frameBytes)) {
+          sendProtocolError('RATE_LIMITED');
+          dispose({ code: 4408, reason: 'Rate limited' });
           return;
         }
 
@@ -438,13 +459,18 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
           dispose({ code: 1013, reason: 'Try again later' });
           return;
         }
+        if (!options.guard.allowFrame(socket, roomId, frameBytes)) {
+          if (actor) sendProtocolError('RATE_LIMITED');
+          dispose({ code: 4408, reason: 'Rate limited' });
+          return;
+        }
 
         pendingFrameCount += 1;
         pendingFrameBytes += frameBytes;
         messageQueue = messageQueue
           .then(() => {
             if (disposed) return;
-            return handleMessage(data, isBinary);
+            return handleMessage(data, isBinary, frameBytes);
           })
           .catch(() => {
             if (disposed) return;

@@ -6,6 +6,7 @@ import Fastify, {
 } from 'fastify';
 import type { AppConfig } from './config.js';
 import { ConnectionRegistry } from './realtime/connection-registry.js';
+import { RealtimeGuard } from './realtime/realtime-guard.js';
 import {
   DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
   roomSocketRoutes,
@@ -41,6 +42,7 @@ export interface BuildAppDependencies {
   store?: RoomStore;
   tokens?: TokenService;
   registry?: ConnectionRegistry;
+  realtimeGuard?: RealtimeGuard;
   now?: () => Date;
   socketAuthTimeoutMs?: number;
   logger?: false;
@@ -61,6 +63,7 @@ export function buildApp(
   const store = dependencies.store ?? new InMemoryRoomStore();
   const tokens = dependencies.tokens ?? new TokenService();
   const registry = dependencies.registry ?? new ConnectionRegistry();
+  const realtimeGuard = dependencies.realtimeGuard ?? new RealtimeGuard();
   const now = dependencies.now ?? (() => new Date());
   const roomService = new RoomService(store, tokens, now);
 
@@ -101,6 +104,7 @@ export function buildApp(
   app.register(roomSocketRoutes, {
     roomService,
     registry,
+    guard: realtimeGuard,
     now,
     authTimeoutMs: dependencies.socketAuthTimeoutMs ?? DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
   });

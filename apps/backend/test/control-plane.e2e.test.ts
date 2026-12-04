@@ -77,6 +77,10 @@ class MessageQueue {
     });
   }
 
+  queuedCount(type: ServerMessageType): number {
+    return this.#queued.get(type)?.length ?? 0;
+  }
+
   dispose(): void {
     this.socket.off('message', this.#onMessage);
     this.socket.off('close', this.#onClose);
@@ -185,22 +189,35 @@ describe('control plane E2E', () => {
         viewerConnected: true,
       });
 
+      const offerOnHost = hostQueue.next('signal.offer');
+      const offerBarrier = viewerQueue.next('error.protocol');
       send(viewerSocket, 'signal.offer', { sdp: 'viewer-offer-sdp' });
-      expect(await hostQueue.next('signal.offer')).toMatchObject({
+      send(viewerSocket, 'presence.ready', { ready: true });
+      expect(await offerOnHost).toMatchObject({
         payload: { from: 'viewer', sdp: 'viewer-offer-sdp' },
       });
+      expect((await offerBarrier).payload.code).toBe('MESSAGE_NOT_ENABLED');
+      expect(viewerQueue.queuedCount('signal.offer')).toBe(0);
 
+      const answerOnViewer = viewerQueue.next('signal.answer');
+      const answerBarrier = hostQueue.next('error.protocol');
       send(hostSocket, 'signal.answer', { sdp: 'host-answer-sdp' });
-      expect(await viewerQueue.next('signal.answer')).toMatchObject({
+      send(hostSocket, 'presence.ready', { ready: true });
+      expect(await answerOnViewer).toMatchObject({
         payload: { from: 'host', sdp: 'host-answer-sdp' },
       });
+      expect((await answerBarrier).payload.code).toBe('MESSAGE_NOT_ENABLED');
+      expect(hostQueue.queuedCount('signal.answer')).toBe(0);
 
+      const viewerIceOnHost = hostQueue.next('signal.ice');
+      const viewerIceBarrier = viewerQueue.next('error.protocol');
       send(viewerSocket, 'signal.ice', {
         candidate: 'viewer-ice',
         sdpMid: 'video',
         sdpMLineIndex: 0,
       });
-      expect(await hostQueue.next('signal.ice')).toMatchObject({
+      send(viewerSocket, 'presence.ready', { ready: true });
+      expect(await viewerIceOnHost).toMatchObject({
         payload: {
           from: 'viewer',
           candidate: 'viewer-ice',
@@ -208,13 +225,18 @@ describe('control plane E2E', () => {
           sdpMLineIndex: 0,
         },
       });
+      expect((await viewerIceBarrier).payload.code).toBe('MESSAGE_NOT_ENABLED');
+      expect(viewerQueue.queuedCount('signal.ice')).toBe(0);
 
+      const hostIceOnViewer = viewerQueue.next('signal.ice');
+      const hostIceBarrier = hostQueue.next('error.protocol');
       send(hostSocket, 'signal.ice', {
         candidate: 'host-ice',
         sdpMid: null,
         sdpMLineIndex: null,
       });
-      expect(await viewerQueue.next('signal.ice')).toMatchObject({
+      send(hostSocket, 'presence.ready', { ready: true });
+      expect(await hostIceOnViewer).toMatchObject({
         payload: {
           from: 'host',
           candidate: 'host-ice',
@@ -222,6 +244,8 @@ describe('control plane E2E', () => {
           sdpMLineIndex: null,
         },
       });
+      expect((await hostIceBarrier).payload.code).toBe('MESSAGE_NOT_ENABLED');
+      expect(hostQueue.queuedCount('signal.ice')).toBe(0);
 
       const hostChatOnHost = hostQueue.next('chat.message');
       const hostChatOnViewer = viewerQueue.next('chat.message');
@@ -248,17 +272,22 @@ describe('control plane E2E', () => {
       });
 
       const commandId = randomUUID();
+      const commandOnHost = hostQueue.next('playback.command');
+      const commandBarrier = viewerQueue.next('error.protocol');
       send(viewerSocket, 'playback.command', {
         commandId,
         baseRevision: 0,
         action: 'play',
       });
-      expect(await hostQueue.next('playback.command')).toMatchObject({
+      send(viewerSocket, 'presence.ready', { ready: true });
+      expect(await commandOnHost).toMatchObject({
         payload: {
           from: 'viewer',
           command: { commandId, baseRevision: 0, action: 'play' },
         },
       });
+      expect((await commandBarrier).payload.code).toBe('MESSAGE_NOT_ENABLED');
+      expect(viewerQueue.queuedCount('playback.command')).toBe(0);
 
       const state = {
         revision: 1,

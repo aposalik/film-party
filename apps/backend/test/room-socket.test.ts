@@ -15,6 +15,12 @@ import {
   MAX_OUTBOUND_BUFFER_BYTES,
 } from '../src/realtime/connection-registry.js';
 import {
+  DEFAULT_REALTIME_GUARD_CONFIG,
+  RealtimeGuard,
+  type RealtimeGuardConfig,
+  type TokenBucketLimit,
+} from '../src/realtime/realtime-guard.js';
+import {
   MAX_PENDING_FRAME_BYTES,
   MAX_PENDING_FRAME_COUNT,
   rawDataByteLength,
@@ -119,6 +125,25 @@ async function connect(
   return socket;
 }
 
+async function connectWithCloseObservation(
+  app: Awaited<ReturnType<typeof createTestApp>>,
+  roomId: string,
+): Promise<{ socket: WebSocket; closed: Promise<{ code: number; reason: string }> }> {
+  if (!app.server.listening) await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected TCP test address');
+  const socket = new WebSocket(
+    `ws://127.0.0.1:${address.port}/v1/rooms/${roomId}/socket`,
+  );
+  sockets.push(socket);
+  const closed = nextClose(socket);
+  await new Promise<void>((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', reject);
+  });
+  return { socket, closed };
+}
+
 async function authenticate(socket: WebSocket, token: string): Promise<ServerMessage[]> {
   const messages = nextServerMessages(socket, 2);
   socket.send(JSON.stringify(clientMessage('session.authenticate', { token })));
@@ -127,6 +152,28 @@ async function authenticate(socket: WebSocket, token: string): Promise<ServerMes
 
 function fakeToken(): string {
   return randomBytes(32).toString('base64url');
+}
+
+function rateBucket(
+  messageCapacity: number,
+  messageRefillPerSecond = 0,
+  byteCapacity = 10_000_000,
+  byteRefillPerSecond = 0,
+): TokenBucketLimit {
+  return {
+    messages: { capacity: messageCapacity, refillPerSecond: messageRefillPerSecond },
+    bytes: { capacity: byteCapacity, refillPerSecond: byteRefillPerSecond },
+  };
+}
+
+function testRealtimeGuard(
+  overrides: Partial<RealtimeGuardConfig>,
+  nowMs: () => number = () => 0,
+): RealtimeGuard {
+  return new RealtimeGuard({
+    nowMs,
+    config: { ...DEFAULT_REALTIME_GUARD_CONFIG, ...overrides },
+  });
 }
 
 class FailingAuthenticationStore extends InMemoryRoomStore {
@@ -400,7 +447,9 @@ describe('room WebSocket sessions', () => {
   );
 
   it('returns MESSAGE_NOT_ENABLED after auth and never broadcasts Task 6 messages', async () => {
-    const app = await appForTest();
+    const registry = new ConnectionRegistry();
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
+    const app = await appForTest({ registry });
     const room = await createRoom(app);
     const viewer = await joinRoom(app, room);
     const hostSocket = await connect(app, room.roomId);
@@ -409,8 +458,7 @@ describe('room WebSocket sessions', () => {
     const hostPresence = nextServerMessages(hostSocket);
     await authenticate(viewerSocket, viewer.viewerToken);
     await hostPresence;
-    const viewerObserver = vi.fn();
-    viewerSocket.on('message', viewerObserver);
+    broadcastSpy.mockClear();
     const response = nextServerMessages(hostSocket);
 
     hostSocket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
@@ -419,11 +467,14 @@ describe('room WebSocket sessions', () => {
       type: 'error.protocol',
       payload: { code: 'MESSAGE_NOT_ENABLED', message: 'Message not enabled' },
     });
-    expect(viewerObserver).not.toHaveBeenCalled();
+    expect(broadcastSpy).not.toHaveBeenCalled();
   });
 
-  it('relays signaling only to the opposite role and never echoes signaling contents', async () => {
-    const app = await appForTest();
+  it('relays signaling exclusively to the opposite server socket', async () => {
+    const registry = new ConnectionRegistry();
+    const sendSpy = vi.spyOn(registry, 'send');
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
+    const app = await appForTest({ registry });
     const room = await createRoom(app);
     const viewer = await joinRoom(app, room);
     const hostSocket = await connect(app, room.roomId);
@@ -432,12 +483,12 @@ describe('room WebSocket sessions', () => {
     const hostPresence = nextServerMessages(hostSocket);
     await authenticate(viewerSocket, viewer.viewerToken);
     await hostPresence;
+    const hostServerSocket = registry.get(room.roomId, 'host');
+    const viewerServerSocket = registry.get(room.roomId, 'viewer');
+    expect(hostServerSocket).toBeDefined();
+    expect(viewerServerSocket).toBeDefined();
 
-    const viewerObserved: ServerMessage[] = [];
-    const observeViewer = (data: WebSocket.RawData) => {
-      viewerObserved.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
-    };
-    viewerSocket.on('message', observeViewer);
+    sendSpy.mockClear();
     const offerOnHost = nextServerMessages(hostSocket);
     viewerSocket.send(
       JSON.stringify(clientMessage('signal.offer', { sdp: 'PRIVATE_VIEWER_OFFER' })),
@@ -446,15 +497,15 @@ describe('room WebSocket sessions', () => {
       type: 'signal.offer',
       payload: { from: 'viewer', sdp: 'PRIVATE_VIEWER_OFFER' },
     });
-    expect(viewerObserved).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ type: 'signal.offer' })]),
-    );
+    expect(
+      sendSpy.mock.calls.filter(([, message]) => message.type === 'signal.offer'),
+    ).toEqual([[hostServerSocket, expect.objectContaining({ type: 'signal.offer' })]]);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'signal.offer'),
+    ).toBe(false);
 
-    const hostObserved: ServerMessage[] = [];
-    const observeHost = (data: WebSocket.RawData) => {
-      hostObserved.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
-    };
-    hostSocket.on('message', observeHost);
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
     const answerOnViewer = nextServerMessages(viewerSocket);
     hostSocket.send(
       JSON.stringify(clientMessage('signal.answer', { sdp: 'PRIVATE_HOST_ANSWER' })),
@@ -463,10 +514,15 @@ describe('room WebSocket sessions', () => {
       type: 'signal.answer',
       payload: { from: 'host', sdp: 'PRIVATE_HOST_ANSWER' },
     });
-    expect(hostObserved).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ type: 'signal.answer' })]),
-    );
+    expect(
+      sendSpy.mock.calls.filter(([, message]) => message.type === 'signal.answer'),
+    ).toEqual([[viewerServerSocket, expect.objectContaining({ type: 'signal.answer' })]]);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'signal.answer'),
+    ).toBe(false);
 
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
     const iceOnHost = nextServerMessages(hostSocket);
     viewerSocket.send(
       JSON.stringify(
@@ -486,9 +542,12 @@ describe('room WebSocket sessions', () => {
         sdpMLineIndex: 0,
       },
     });
-
-    viewerSocket.off('message', observeViewer);
-    hostSocket.off('message', observeHost);
+    expect(
+      sendSpy.mock.calls.filter(([, message]) => message.type === 'signal.ice'),
+    ).toEqual([[hostServerSocket, expect.objectContaining({ type: 'signal.ice' })]]);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'signal.ice'),
+    ).toBe(false);
   });
 
   it('returns PEER_UNAVAILABLE without echoing signaling payload when the peer is absent', async () => {
@@ -623,8 +682,12 @@ describe('room WebSocket sessions', () => {
 
   it('forbids host commands and viewer states without mutation or relay', async () => {
     const store = new InMemoryRoomStore();
+    const registry = new ConnectionRegistry();
+    const sendSpy = vi.spyOn(registry, 'send');
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
     const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
       store,
+      registry,
       now: () => TEST_NOW,
       logger: false,
     });
@@ -638,8 +701,8 @@ describe('room WebSocket sessions', () => {
     const hostPresence = nextServerMessages(hostSocket);
     await authenticate(viewerSocket, viewer.viewerToken);
     await hostPresence;
-    const viewerObserved = vi.fn();
-    viewerSocket.on('message', viewerObserved);
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
     const hostError = nextServerMessages(hostSocket);
     const forbiddenCommand = {
       commandId: randomUUID(),
@@ -653,10 +716,15 @@ describe('room WebSocket sessions', () => {
       type: 'error.protocol',
       payload: { code: 'ROLE_FORBIDDEN', message: 'Role forbidden' },
     });
-    expect(viewerObserved).not.toHaveBeenCalled();
+    expect(
+      sendSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
 
-    const hostObserved = vi.fn();
-    hostSocket.on('message', hostObserved);
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
     const viewerError = nextServerMessages(viewerSocket);
     viewerSocket.send(
       JSON.stringify(
@@ -674,7 +742,12 @@ describe('room WebSocket sessions', () => {
       type: 'error.protocol',
       payload: { code: 'ROLE_FORBIDDEN', message: 'Role forbidden' },
     });
-    expect(hostObserved).not.toHaveBeenCalled();
+    expect(
+      sendSpy.mock.calls.some(([, message]) => message.type === 'playback.state'),
+    ).toBe(false);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'playback.state'),
+    ).toBe(false);
     expect(await store.get(room.roomId)).toMatchObject({
       latestPlayback: { revision: 0 },
       seenCommandIds: new Set(),
@@ -682,7 +755,10 @@ describe('room WebSocket sessions', () => {
   });
 
   it('rejects duplicate and stale viewer commands with authoritative state and no host relay', async () => {
-    const app = await appForTest();
+    const registry = new ConnectionRegistry();
+    const sendSpy = vi.spyOn(registry, 'send');
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
+    const app = await appForTest({ registry });
     const room = await createRoom(app);
     const viewer = await joinRoom(app, room);
     const hostSocket = await connect(app, room.roomId);
@@ -696,15 +772,22 @@ describe('room WebSocket sessions', () => {
     viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
     await accepted;
 
+    sendSpy.mockClear();
     const duplicateError = nextServerMessages(viewerSocket);
     viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
     expect((await duplicateError)[0]).toMatchObject({
       type: 'error.protocol',
       payload: { code: 'DUPLICATE', currentState: { revision: 0 } },
     });
+    expect(
+      sendSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
 
-    const hostObserved = vi.fn();
-    hostSocket.on('message', hostObserved);
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
     const staleError = nextServerMessages(viewerSocket);
     viewerSocket.send(
       JSON.stringify(
@@ -719,11 +802,19 @@ describe('room WebSocket sessions', () => {
       type: 'error.protocol',
       payload: { code: 'STALE_REVISION', currentState: { revision: 0 } },
     });
-    expect(hostObserved).not.toHaveBeenCalled();
+    expect(
+      sendSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
+    expect(
+      broadcastSpy.mock.calls.some(([, message]) => message.type === 'playback.command'),
+    ).toBe(false);
   });
 
   it('rejects same and skipped host revisions with current authoritative state and no broadcast', async () => {
-    const app = await appForTest();
+    const registry = new ConnectionRegistry();
+    const sendSpy = vi.spyOn(registry, 'send');
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
+    const app = await appForTest({ registry });
     const room = await createRoom(app);
     const viewer = await joinRoom(app, room);
     const hostSocket = await connect(app, room.roomId);
@@ -746,8 +837,8 @@ describe('room WebSocket sessions', () => {
     await Promise.all([hostState, viewerState]);
 
     for (const revision of [1, 3]) {
-      const viewerObserved = vi.fn();
-      viewerSocket.on('message', viewerObserved);
+      sendSpy.mockClear();
+      broadcastSpy.mockClear();
       const response = nextServerMessages(hostSocket);
       hostSocket.send(
         JSON.stringify(clientMessage('playback.state', { ...state, revision })),
@@ -756,8 +847,12 @@ describe('room WebSocket sessions', () => {
         type: 'error.protocol',
         payload: { code: 'INVALID_REVISION', currentState: state },
       });
-      expect(viewerObserved).not.toHaveBeenCalled();
-      viewerSocket.off('message', viewerObserved);
+      expect(
+        sendSpy.mock.calls.some(([, message]) => message.type === 'playback.state'),
+      ).toBe(false);
+      expect(
+        broadcastSpy.mock.calls.some(([, message]) => message.type === 'playback.state'),
+      ).toBe(false);
     }
   });
 
@@ -814,6 +909,164 @@ describe('room WebSocket sessions', () => {
     });
   });
 
+  it.each([
+    ['global admission', { maxConnectionsGlobal: 1, maxConnectionsPerIp: 10 }],
+    ['per-IP admission', { maxConnectionsGlobal: 10, maxConnectionsPerIp: 1 }],
+  ] as const)('rejects %s excess and admits a later socket after idempotent release', async (_name, limits) => {
+    const guard = testRealtimeGuard(limits);
+    const app = await appForTest({ realtimeGuard: guard });
+    const room = await createRoom(app);
+    const first = await connect(app, room.roomId);
+    const excess = await connectWithCloseObservation(app, room.roomId);
+
+    expect(await excess.closed).toEqual({ code: 4408, reason: 'Rate limited' });
+    const firstClosed = nextClose(first);
+    first.close();
+    await firstClosed;
+    await vi.waitFor(() => expect(guard.stats().activeConnections).toBe(0));
+
+    const replacement = await connect(app, room.roomId);
+    await authenticate(replacement, room.hostToken);
+    expect(replacement.readyState).toBe(WebSocket.OPEN);
+    expect(guard.stats().activeConnections).toBe(1);
+  });
+
+  it('closes authenticated sockets after sustained sequential frames exceed the total bucket', async () => {
+    const guard = testRealtimeGuard({ framePerSocket: rateBucket(2) });
+    const app = await appForTest({ realtimeGuard: guard });
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+
+    const first = nextServerMessages(socket);
+    socket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+    expect((await first)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'MESSAGE_NOT_ENABLED' },
+    });
+
+    const limited = nextServerMessages(socket);
+    const closed = nextClose(socket);
+    socket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+    expect((await limited)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'RATE_LIMITED', message: 'Rate limit exceeded' },
+    });
+    expect(await closed).toEqual({ code: 4408, reason: 'Rate limited' });
+  });
+
+  it('allows a sequential frame after deterministic token refill', async () => {
+    let nowMs = 0;
+    const guard = testRealtimeGuard(
+      { framePerSocket: rateBucket(2, 1) },
+      () => nowMs,
+    );
+    const app = await appForTest({ realtimeGuard: guard });
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+    const first = nextServerMessages(socket);
+    socket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+    await first;
+
+    nowMs += 1_000;
+    const refilled = nextServerMessages(socket);
+    socket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+    expect((await refilled)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'MESSAGE_NOT_ENABLED' },
+    });
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('aggregates the sustained room bucket across host and viewer', async () => {
+    const guard = testRealtimeGuard({ framePerRoom: rateBucket(2) });
+    const app = await appForTest({ realtimeGuard: guard });
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const limited = nextServerMessages(hostSocket);
+    const closed = nextClose(hostSocket);
+
+    hostSocket.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+
+    expect((await limited)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'RATE_LIMITED' },
+    });
+    expect(await closed).toEqual({ code: 4408, reason: 'Rate limited' });
+    expect(viewerSocket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('enforces the sustained global bucket across separate rooms', async () => {
+    const guard = testRealtimeGuard({ frameGlobal: rateBucket(2) });
+    const app = await appForTest({ realtimeGuard: guard });
+    const firstRoom = await createRoom(app);
+    const secondRoom = await createRoom(app);
+    const first = await connect(app, firstRoom.roomId);
+    await authenticate(first, firstRoom.hostToken);
+    const second = await connect(app, secondRoom.roomId);
+    await authenticate(second, secondRoom.hostToken);
+    const limited = nextServerMessages(first);
+    const closed = nextClose(first);
+
+    first.send(JSON.stringify(clientMessage('presence.ready', { ready: true })));
+
+    expect((await limited)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'RATE_LIMITED' },
+    });
+    expect(await closed).toEqual({ code: 4408, reason: 'Rate limited' });
+    expect(second.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it.each([
+    [
+      'signalingPerSocket',
+      'signal.offer',
+      { sdp: 'bounded-offer' },
+      { type: 'error.protocol', payload: { code: 'PEER_UNAVAILABLE' } },
+    ],
+    [
+      'chatPerSocket',
+      'chat.send',
+      { text: 'bounded-chat' },
+      { type: 'chat.message', payload: { text: 'bounded-chat' } },
+    ],
+    [
+      'playbackPerSocket',
+      'playback.command',
+      { commandId: randomUUID(), baseRevision: 0, action: 'play' },
+      { type: 'error.protocol', payload: { code: 'ROLE_FORBIDDEN' } },
+    ],
+  ] as const)(
+    'enforces the authenticated %s bucket with validated RATE_LIMITED response',
+    async (limitName, type, payload, firstExpected) => {
+      const guard = testRealtimeGuard({ [limitName]: rateBucket(1) });
+      const app = await appForTest({ realtimeGuard: guard });
+      const room = await createRoom(app);
+      const socket = await connect(app, room.roomId);
+      await authenticate(socket, room.hostToken);
+      const first = nextServerMessages(socket);
+      socket.send(JSON.stringify(clientMessage(type, payload)));
+      expect((await first)[0]).toMatchObject(firstExpected);
+
+      const limited = nextServerMessages(socket);
+      const closed = nextClose(socket);
+      socket.send(JSON.stringify(clientMessage(type, payload)));
+      expect((await limited)[0]).toMatchObject({
+        type: 'error.protocol',
+        payload: { code: 'RATE_LIMITED', message: 'Rate limit exceeded' },
+      });
+      expect(await closed).toEqual({ code: 4408, reason: 'Rate limited' });
+    },
+  );
+
   it('rejects repeated authentication without changing the established identity', async () => {
     const registry = new ConnectionRegistry();
     const app = await appForTest({ registry });
@@ -846,6 +1099,42 @@ describe('room WebSocket sessions', () => {
     socket.send('x'.repeat(1_200_000));
 
     expect((await closed).code).toBe(1009);
+  });
+
+  it('closes pre-authentication rate excess without response amplification', async () => {
+    const blocked = blockingAuthenticationStore();
+    const guard = testRealtimeGuard({ framePerSocket: rateBucket(1) });
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store: blocked.store,
+      realtimeGuard: guard,
+      now: () => TEST_NOW,
+      logger: false,
+      socketAuthTimeoutMs: 1_000,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    const frame = JSON.stringify(clientMessage('session.authenticate', { token: room.hostToken }));
+    const observed = vi.fn();
+    socket.on('message', observed);
+    const closed = nextClose(socket);
+
+    socket.send(frame);
+    await blocked.started;
+    socket.send(frame);
+
+    try {
+      expect(await closed).toEqual({ code: 4408, reason: 'Rate limited' });
+    } finally {
+      blocked.releaseGate();
+    }
+    expect(observed).not.toHaveBeenCalled();
+    expect(guard.stats()).toEqual({
+      activeConnections: 0,
+      ipEntries: 0,
+      roomEntries: 0,
+    });
   });
 
   it('bounds pending frame count and cancels queued work after terminal overflow', async () => {
