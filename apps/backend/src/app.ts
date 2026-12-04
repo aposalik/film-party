@@ -5,6 +5,11 @@ import Fastify, {
   type FastifyServerOptions,
 } from 'fastify';
 import type { AppConfig } from './config.js';
+import { ConnectionRegistry } from './realtime/connection-registry.js';
+import {
+  DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
+  roomSocketRoutes,
+} from './realtime/room-socket.js';
 import { InMemoryRoomStore } from './rooms/in-memory-room-store.js';
 import { RoomService } from './rooms/room-service.js';
 import type { RoomStore } from './rooms/room-store.js';
@@ -30,10 +35,14 @@ interface LogStream {
   write(message: string): void;
 }
 
+const MAX_INBOUND_PAYLOAD_BYTES = 1_100_000;
+
 export interface BuildAppDependencies {
   store?: RoomStore;
   tokens?: TokenService;
+  registry?: ConnectionRegistry;
   now?: () => Date;
+  socketAuthTimeoutMs?: number;
   logger?: false;
   loggerStream?: LogStream;
 }
@@ -51,6 +60,7 @@ export function buildApp(
   const app: FastifyInstance = Fastify({ logger });
   const store = dependencies.store ?? new InMemoryRoomStore();
   const tokens = dependencies.tokens ?? new TokenService();
+  const registry = dependencies.registry ?? new ConnectionRegistry();
   const now = dependencies.now ?? (() => new Date());
   const roomService = new RoomService(store, tokens, now);
 
@@ -70,10 +80,29 @@ export function buildApp(
     return reply.code(404).send({ code: 'NOT_FOUND' });
   });
 
-  app.register(websocket);
+  app.register(websocket, {
+    options: { maxPayload: MAX_INBOUND_PAYLOAD_BYTES },
+    errorHandler(error, socket, request) {
+      if ('code' in error && error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+        socket.close(1009, 'Message too large');
+        return;
+      }
+      request.log.error(
+        { errorName: 'WebSocketTransportError', requestId: request.id },
+        'websocket transport failed',
+      );
+      socket.close(1011, 'Internal error');
+    },
+  });
   app.register(roomRoutes, {
     roomService,
     publicBaseUrl: config.PUBLIC_BASE_URL,
+  });
+  app.register(roomSocketRoutes, {
+    roomService,
+    registry,
+    now,
+    authTimeoutMs: dependencies.socketAuthTimeoutMs ?? DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
   });
 
   return app;

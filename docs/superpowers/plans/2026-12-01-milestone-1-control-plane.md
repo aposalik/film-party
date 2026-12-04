@@ -782,164 +782,110 @@ Expected: create returns `201` without a duplicate `viewerInviteToken`; join ret
 
 ## Task 5: Authenticate WebSockets and publish presence
 
+**Scope:** Authenticate-first room sessions and connection presence only. Signaling, chat,
+and playback messages remain disabled until Task 6.
+
 **Files:**
-- Create: `apps/backend/src/realtime/connection-registry.ts`
-- Create: `apps/backend/src/realtime/room-socket.ts`
-- Modify: `apps/backend/src/app.ts`
-- Test: `apps/backend/test/room-socket.test.ts`
 
-- [ ] **Step 1: Write failing WebSocket authentication test**
+- Create `apps/backend/src/realtime/connection-registry.ts`
+- Create `apps/backend/src/realtime/room-socket.ts`
+- Create `apps/backend/test/room-socket.test.ts`
+- Modify `apps/backend/src/app.ts`
+- Modify `apps/backend/test/helpers/test-app.ts`
 
-```ts
-// apps/backend/test/room-socket.test.ts
-import WebSocket from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
-import { buildTestApp } from './helpers/test-app.js';
+### Step 1: Start with a failing socket test
 
-const event = (type: string, payload: unknown) => ({
-  protocolVersion: 1, eventId: crypto.randomUUID(), sentAt: new Date().toISOString(), type, payload,
-});
-
-it('authenticates host without putting a token in the URL', async () => {
-  const app = await buildTestApp();
-  await app.listen({ port: 0, host: '127.0.0.1' });
-  const room = (await app.inject({ method: 'POST', url: '/v1/rooms' })).json();
-  const address = app.server.address();
-  if (!address || typeof address === 'string') throw new Error('missing test address');
-  const ws = new WebSocket(`ws://127.0.0.1:${address.port}/v1/rooms/${room.roomId}/socket`);
-  await new Promise<void>((resolve) => ws.once('open', resolve));
-  ws.send(JSON.stringify(event('session.authenticate', { token: room.hostToken })));
-  const message = await new Promise<string>((resolve) => ws.once('message', data => resolve(data.toString())));
-  expect(JSON.parse(message)).toMatchObject({ type: 'session.authenticated', payload: { role: 'host' } });
-  ws.close();
-  await app.close();
-});
-```
-
-- [ ] **Step 2: Run and verify failure**
-
-Run: `npm test -w @watch-together/backend -- room-socket.test.ts`
-
-Expected: FAIL with WebSocket route `404`.
-
-- [ ] **Step 3: Implement connection registry**
-
-```ts
-// apps/backend/src/realtime/connection-registry.ts
-import WebSocket from 'ws';
-import type { ActorRole, ServerMessage } from '@watch-together/protocol';
-
-export class ConnectionRegistry {
-  private readonly sockets = new Map<string, Map<ActorRole, WebSocket>>();
-  set(roomId: string, role: ActorRole, socket: WebSocket) {
-    const room = this.sockets.get(roomId) ?? new Map();
-    room.set(role, socket); this.sockets.set(roomId, room);
-  }
-  delete(roomId: string, role: ActorRole) { this.sockets.get(roomId)?.delete(role); }
-  get(roomId: string, role: ActorRole) { return this.sockets.get(roomId)?.get(role); }
-  snapshot(roomId: string) {
-    const room = this.sockets.get(roomId);
-    return { hostConnected: room?.has('host') ?? false, viewerConnected: room?.has('viewer') ?? false };
-  }
-  send(socket: WebSocket, message: ServerMessage) {
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
-  }
-  broadcast(roomId: string, message: ServerMessage) {
-    for (const socket of this.sockets.get(roomId)?.values() ?? []) this.send(socket, message);
-  }
-}
-```
-
-- [ ] **Step 4: Implement authenticate-first socket route**
-
-`room-socket.ts` must use one helper to build every server envelope and close unauthenticated sockets after five seconds:
-
-```ts
-// apps/backend/src/realtime/room-socket.ts
-import { randomUUID } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
-import {
-  ClientMessageSchema,
-  ServerMessageSchema,
-  type ActorRole,
-  type ClientMessage,
-  type ServerMessage,
-} from '@watch-together/protocol';
-import type { RoomService } from '../rooms/room-service.js';
-import { ConnectionRegistry } from './connection-registry.js';
-
-export const serverEvent = (type: ServerMessage['type'], payload: unknown): ServerMessage =>
-  ServerMessageSchema.parse({
-    protocolVersion: 1,
-    eventId: randomUUID(),
-    sentAt: new Date().toISOString(),
-    type,
-    payload,
-  });
-
-export async function registerRoomSocket(app: FastifyInstance, rooms: RoomService, registry: ConnectionRegistry) {
-  app.get('/v1/rooms/:roomId/socket', { websocket: true }, (socket, request) => {
-    const { roomId } = request.params as { roomId: string };
-    let role: ActorRole | null = null;
-    const authTimer = setTimeout(() => socket.close(4401, 'authentication timeout'), 5_000);
-
-    socket.on('message', async raw => {
-      let message: ClientMessage;
-      try { message = ClientMessageSchema.parse(JSON.parse(raw.toString())); }
-      catch { registry.send(socket, serverEvent('error.protocol', { code: 'INVALID_MESSAGE', message: 'Message failed schema validation' })); return; }
-
-      if (role === null) {
-        if (message.type !== 'session.authenticate') { socket.close(4401, 'authenticate first'); return; }
-        try {
-          const actor = await rooms.authenticate(roomId, message.payload.token);
-          if (registry.get(roomId, actor.role)) {
-            socket.close(4409, `${actor.role} already connected`);
-            return;
-          }
-          role = actor.role;
-          clearTimeout(authTimer);
-          registry.set(roomId, role, socket);
-          registry.send(socket, serverEvent('session.authenticated', actor));
-          registry.broadcast(roomId, serverEvent('presence.snapshot', registry.snapshot(roomId)));
-        } catch { socket.close(4403, 'unauthorized'); }
-        return;
-      }
-      registry.send(socket, serverEvent('error.protocol', {
-        code: 'MESSAGE_NOT_ENABLED',
-        message: 'Authenticated relay messages are enabled in the next milestone task',
-      }));
-    });
-
-    socket.on('close', () => {
-      clearTimeout(authTimer);
-      if (role) { registry.delete(roomId, role); registry.broadcast(roomId, serverEvent('presence.snapshot', registry.snapshot(roomId))); }
-    });
-  });
-}
-```
-
-Update the composition root so HTTP and WebSocket handlers share one room service and registry:
-
-```ts
-// additions/replacement inside buildApp()
-const store = new InMemoryRoomStore();
-const rooms = new RoomService(store, new TokenService());
-const registry = new ConnectionRegistry();
-await registerRoomRoutes(app, rooms, config);
-await registerRoomSocket(app, rooms, registry);
-return app;
-```
-
-- [ ] **Step 5: Run tests and commit**
+Create a room, open `/v1/rooms/:roomId/socket` without a query string, send a valid
+`session.authenticate` envelope as the first frame, and assert that every received event
+parses through `ServerMessageSchema`. Run:
 
 ```bash
 npm test -w @watch-together/backend -- room-socket.test.ts
-npm run typecheck -w @watch-together/backend
-git add apps/backend/src apps/backend/test/room-socket.test.ts
-git commit -m "feat(backend): authenticate room sockets"
 ```
 
-Expected: host authentication and presence tests PASS; URL contains no token.
+Before registering the route, record the expected `Unexpected server response: 404` failure.
+
+### Step 2: Add atomic connection ownership
+
+Implement one shared `ConnectionRegistry` with synchronous role ownership:
+
+```ts
+claim(roomId: string, role: ActorRole, socket: WebSocket): boolean
+release(roomId: string, role: ActorRole, socket: WebSocket): boolean
+get(roomId: string, role: ActorRole): WebSocket | undefined
+snapshot(roomId: string): PresenceSnapshot
+send(socket: WebSocket, message: ServerMessage): boolean
+broadcast(roomId: string, message: ServerMessage): number
+```
+
+`claim` rejects an existing `OPEN` or `CONNECTING` owner, but may replace a terminal socket.
+`release` succeeds only for the exact registered socket and removes empty room maps. Presence
+reflects active host/viewer ownership. `send` accepts only `OPEN` sockets and refuses outbound
+work when `bufferedAmount` exceeds the documented 1 MiB cap, closing with 1013 rather than
+allowing an unbounded queue.
+
+### Step 3: Register the bounded authenticate-first route
+
+Register `@fastify/websocket` before the socket route with a finite payload limit of about
+1.1 MB. Construct one `RoomService` and one `ConnectionRegistry` per app, shared by all HTTP
+and WebSocket routes. Keep production defaults secure while allowing tests to inject the
+clock, registry, logger stream, and a shorter authentication timeout.
+
+For `/v1/rooms/:roomId/socket`:
+
+1. Reject every query string with close code 4400; never read credentials from query or headers.
+2. Start a five-second, unref'ed authentication timer (shorter only through test injection).
+3. Parse JSON and validate every frame with `ClientMessageSchema`.
+4. Before authentication, require `session.authenticate` as the first valid message.
+5. Map both unknown rooms and invalid credentials to the same generic 4403 close.
+6. Atomically claim the authenticated role; reject duplicates with 4409 without replacing the
+   current owner.
+7. Clear the timer, send a schema-validated `session.authenticated`, then broadcast a validated
+   `presence.snapshot`.
+8. Return `error.protocol` with `MESSAGE_NOT_ENABLED` for valid Task 6 messages. Repeated auth
+   receives a generic protocol error and cannot change identity.
+9. On malformed JSON/schema, send one generic validated protocol error when writable, then
+   close 4400 without parser, Zod, token, or role-secret detail.
+10. Serialize/catch async message work so listener failures cannot become unhandled rejections.
+11. On close/error, clear the timer, exact-release the socket, and broadcast presence only when
+    ownership changed.
+
+Create every outbound envelope through one helper that adds protocol version 1, a UUID event
+ID, and the injected clock's ISO timestamp, then calls `ServerMessageSchema.parse` before send.
+Keep close reasons and logs generic and credential-free.
+
+### Step 4: Cover security, concurrency, cleanup, and bounds
+
+Add deterministic tests for:
+
+- host authentication and the initial `true/false` snapshot;
+- viewer authentication and `true/true` presence for both participants;
+- viewer disconnect, host update, and empty registry cleanup after both disconnect;
+- identical 4403 code/reason for invalid tokens and unknown rooms;
+- non-auth first message (4401), malformed/schema-invalid frames (generic error + 4400), and
+  injected authentication timeout (4401);
+- rejection of query credentials (4400) with the credential absent from captured logs;
+- duplicate host and viewer rejection (4409) without replacing the original;
+- exact-socket release semantics, including stale release protection;
+- `MESSAGE_NOT_ENABLED` without relay and repeated auth without identity mutation;
+- oversized inbound payload closure and outbound backpressure refusal/1013 closure;
+- validation of every observed outbound event with `ServerMessageSchema`;
+- complete client, app, and timer cleanup without fixed sleeps or hanging handles.
+
+Task 6 routing remains disabled: do not add signaling relay, chat persistence, or playback
+routing in this task.
+
+### Step 5: Verify and commit
+
+```bash
+npm test -w @watch-together/backend -- room-socket.test.ts
+npm test -w @watch-together/backend
+npm run typecheck -w @watch-together/backend
+npm run build -w @watch-together/backend
+npm test -w @watch-together/protocol
+git diff --check
+git commit -m "feat(backend): authenticate room sockets"
+```
 
 ## Task 6: Relay signaling/chat and enforce authoritative playback
 
