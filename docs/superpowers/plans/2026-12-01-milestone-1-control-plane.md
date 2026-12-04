@@ -578,133 +578,171 @@ Expected: focused and regression tests pass, test-aware typecheck proves union n
 - Create: `apps/backend/test/helpers/test-app.ts`
 - Test: `apps/backend/test/room-routes.test.ts`
 
-- [ ] **Step 1: Write failing HTTP route tests**
+- [ ] **Step 1: Write failing config and HTTP route tests**
+
+Cover configuration defaults, string port coercion, invalid ports, and rejection of non-HTTP(S), credential-bearing, fragmented, or malformed public URLs. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, trailing-slash normalization, and a deterministic injected clock. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
 
 ```ts
-// apps/backend/test/room-routes.test.ts
-import { describe, expect, it } from 'vitest';
-import { buildTestApp } from './helpers/test-app.js';
+const CreatedRoomResponseSchema = z.object({
+  roomId: z.uuid(),
+  hostToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  inviteUrl: z.url(),
+  inviteExpiresAt: z.iso.datetime(),
+}).strict();
 
-describe('room routes', () => {
-  it('creates and joins a two-person room', async () => {
-    const app = await buildTestApp();
-    const created = await app.inject({ method: 'POST', url: '/v1/rooms' });
-    expect(created.statusCode).toBe(201);
-    const room = created.json();
-    expect(room.inviteUrl).toContain(`#token=`);
-
-    const inviteToken = room.inviteUrl.split('#token=')[1];
-    const joined = await app.inject({
-      method: 'POST', url: '/v1/rooms/join',
-      payload: { roomId: room.roomId, inviteToken },
-    });
-    expect(joined.statusCode).toBe(200);
-
-    const replay = await app.inject({
-      method: 'POST', url: '/v1/rooms/join',
-      payload: { roomId: room.roomId, inviteToken },
-    });
-    expect(replay.statusCode).toBe(409);
-    await app.close();
-  });
+it('maps invite replay to a stable 409 response', async () => {
+  const app = await appForTest();
+  const room = await createRoom(app);
+  const payload = { roomId: room.roomId, inviteToken: inviteTokenFrom(room.inviteUrl) };
+  expect((await app.inject({ method: 'POST', url: '/v1/rooms/join', payload })).statusCode).toBe(200);
+  const replay = await app.inject({ method: 'POST', url: '/v1/rooms/join', payload });
+  expect(replay.statusCode).toBe(409);
+  expect(replay.json()).toEqual({ code: 'INVITE_CONSUMED' });
 });
 ```
 
-- [ ] **Step 2: Run and verify failure**
+- [ ] **Step 2: Run and verify the TDD failure**
 
 Run: `npm test -w @watch-together/backend -- room-routes.test.ts`
 
-Expected: FAIL because `buildTestApp` and HTTP routes do not exist.
+Expected: FAIL with a missing `src/config.js`/composition-root module before any Task 4 production code exists.
 
-- [ ] **Step 3: Implement config and application composition**
+- [ ] **Step 3: Implement validated runtime configuration**
 
 ```ts
 // apps/backend/src/config.ts
-import { z } from 'zod';
+const PublicBaseUrlSchema = z.url().superRefine((value, context) => {
+  if (!URL.canParse(value)) return;
+  const url = new URL(value);
+  if (!['http:', 'https:'].includes(url.protocol)) context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must use http or https' });
+  if (url.username !== '' || url.password !== '') context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain credentials' });
+  if (url.hash !== '') context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain a fragment' });
+});
+
 export const ConfigSchema = z.object({
-  PORT: z.coerce.number().int().positive().default(3000),
-  HOST: z.string().default('127.0.0.1'),
-  PUBLIC_BASE_URL: z.string().url().default('http://localhost:3000'),
+  PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
+  HOST: z.string().trim().min(1).max(255).default('127.0.0.1'),
+  PUBLIC_BASE_URL: PublicBaseUrlSchema.default('http://localhost:3000'),
 });
 export type AppConfig = z.infer<typeof ConfigSchema>;
 ```
 
+Do not make the object strict because it parses `process.env`, which contains unrelated keys.
+
+- [ ] **Step 4: Implement the dependency-injected composition root**
+
 ```ts
 // apps/backend/src/app.ts
-import Fastify from 'fastify';
-import websocket from '@fastify/websocket';
-import type { AppConfig } from './config.js';
-import { TokenService } from './security/token-service.js';
-import { InMemoryRoomStore } from './rooms/in-memory-room-store.js';
-import { RoomService } from './rooms/room-service.js';
-import { registerRoomRoutes } from './routes/room-routes.js';
+export interface BuildAppDependencies {
+  store?: RoomStore;
+  tokens?: TokenService;
+  now?: () => Date;
+  logger?: false;
+}
 
-export async function buildApp(config: AppConfig) {
-  const app = Fastify({ logger: { redact: ['req.headers.authorization', 'req.body.inviteToken'] } });
-  await app.register(websocket);
-  const rooms = new RoomService(new InMemoryRoomStore(), new TokenService());
-  await registerRoomRoutes(app, rooms, config);
+export function buildApp(config: AppConfig, dependencies: BuildAppDependencies = {}): FastifyInstance {
+  const app = Fastify({
+    logger: dependencies.logger === false ? false : {
+      redact: { paths: ['req.headers.authorization', 'req.body'], censor: '[REDACTED]' },
+    },
+  });
+  const rooms = new RoomService(
+    dependencies.store ?? new InMemoryRoomStore(),
+    dependencies.tokens ?? new TokenService(),
+    dependencies.now ?? (() => new Date()),
+  );
+
+  app.register(websocket); // registration only; Task 5 owns all socket routes and handlers
+  app.register(roomRoutes, { roomService: rooms, publicBaseUrl: config.PUBLIC_BASE_URL });
   return app;
 }
 ```
 
-- [ ] **Step 4: Implement HTTP routes, test helper, and server entrypoint**
+Redacting the entire request body protects `inviteToken` recursively. Do not log returned host/viewer credentials or invite URLs explicitly.
+
+- [ ] **Step 5: Implement strict room routes and deterministic error translation**
 
 ```ts
-// apps/backend/src/routes/room-routes.ts
-import type { FastifyInstance } from 'fastify';
-import { z } from 'zod';
-import type { AppConfig } from '../config.js';
-import { RoomDomainError } from '../rooms/room-errors.js';
-import type { RoomService } from '../rooms/room-service.js';
+const JoinRoomBodySchema = z.object({
+  roomId: z.uuid(),
+  inviteToken: z.string().min(32).max(256).regex(/^[A-Za-z0-9_-]+$/),
+}).strict();
 
-const JoinBody = z.object({ roomId: z.string().uuid(), inviteToken: z.string().min(32).max(256) });
+const JOIN_ERROR_STATUS = {
+  ROOM_NOT_FOUND: 404,
+  INVALID_INVITE: 401,
+  INVITE_CONSUMED: 409,
+  INVITE_EXPIRED: 410,
+} as const;
 
-export async function registerRoomRoutes(app: FastifyInstance, rooms: RoomService, config: AppConfig) {
-  app.post('/v1/rooms', async (_request, reply) =>
-    reply.code(201).send(await rooms.createRoom(config.PUBLIC_BASE_URL)));
+app.post('/v1/rooms', async (_request, reply) => {
+  const created = await roomService.createRoom(publicBaseUrl);
+  reply.code(201);
+  return {
+    roomId: created.roomId,
+    hostToken: created.hostToken,
+    inviteUrl: created.inviteUrl,
+    inviteExpiresAt: created.inviteExpiresAt,
+  }; // intentionally omit viewerInviteToken; the fragment URL is the invitation
+});
 
-  app.post('/v1/rooms/join', async (request, reply) => {
-    try {
-      const { roomId, inviteToken } = JoinBody.parse(request.body);
-      return await rooms.joinRoom(roomId, inviteToken);
-    } catch (error) {
-      if (error instanceof z.ZodError) return reply.code(400).send({ code: 'INVALID_REQUEST' });
-      if (error instanceof RoomDomainError) {
-        const status = error.code === 'INVITE_CONSUMED' ? 409 : error.code === 'INVITE_EXPIRED' ? 410 : 401;
-        return reply.code(status).send({ code: error.code });
-      }
-      throw error;
+app.post('/v1/rooms/join', async (request, reply) => {
+  const parsed = JoinRoomBodySchema.safeParse(request.body);
+  if (!parsed.success) return reply.code(400).send({ code: 'INVALID_REQUEST' });
+  try {
+    return await roomService.joinRoom(parsed.data.roomId, parsed.data.inviteToken);
+  } catch (error) {
+    if (!(error instanceof RoomDomainError)) throw error;
+    switch (error.code) {
+      case 'ROOM_NOT_FOUND':
+      case 'INVALID_INVITE':
+      case 'INVITE_CONSUMED':
+      case 'INVITE_EXPIRED':
+        return reply.code(JOIN_ERROR_STATUS[error.code]).send({ code: error.code });
+      case 'UNAUTHORIZED':
+      case 'INVALID_REVISION':
+        throw error;
     }
-  });
-}
+  }
+});
 ```
+
+Map only errors that `joinRoom` owns. Unexpected errors and unexpected domain codes must reach Fastify's 500 path rather than being mislabeled as invite failures.
+
+- [ ] **Step 6: Add the deterministic test helper and server entrypoint**
 
 ```ts
 // apps/backend/test/helpers/test-app.ts
-import { buildApp } from '../../src/app.js';
-export const buildTestApp = () => buildApp({ PORT: 0, HOST: '127.0.0.1', PUBLIC_BASE_URL: 'https://watch.test' });
-```
+export async function createTestApp(options: TestAppOptions = {}) {
+  const config = ConfigSchema.parse({ PORT: 3000, HOST: '127.0.0.1', PUBLIC_BASE_URL: 'https://watch.example', ...options.config });
+  const app = buildApp(config, { logger: false, now: options.now ?? (() => TEST_NOW) });
+  await app.ready();
+  return app;
+}
 
-```ts
 // apps/backend/src/server.ts
-import { buildApp } from './app.js';
-import { ConfigSchema } from './config.js';
 const config = ConfigSchema.parse(process.env);
-const app = await buildApp(config);
-await app.listen({ port: config.PORT, host: config.HOST });
+const app = buildApp(config);
+await app.listen({ host: config.HOST, port: config.PORT });
 ```
 
-- [ ] **Step 5: Run tests and commit**
+Do not add custom shutdown or cleanup behavior; Task 7 owns lifecycle cleanup.
+
+- [ ] **Step 7: Run all gates, inspect scope, and commit**
 
 ```bash
 npm test -w @watch-together/backend -- room-routes.test.ts
+npm test -w @watch-together/backend
 npm run typecheck -w @watch-together/backend
-git add apps/backend/src apps/backend/test
+npm run build -w @watch-together/backend
+npm test -w @watch-together/protocol
+git diff --check
+git diff --stat
 git commit -m "feat(backend): expose room lifecycle API"
 ```
 
-Expected: create returns `201`, first join `200`, repeated join `409`.
+Expected: create returns `201` without a duplicate `viewerInviteToken`; join returns `200` once; replay `409`; expired `410`; wrong invite `401`; unknown room `404`; invalid/extra input `400`. Existing room-domain tests stay green. Scope contains no socket route, signaling, chat, delete-room endpoint, health endpoint, cleanup timer, or Flutter/Swift code.
+
 
 ## Task 5: Authenticate WebSockets and publish presence
 

@@ -1,0 +1,225 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { ConfigSchema } from '../src/config.js';
+import { createTestApp, TEST_NOW } from './helpers/test-app.js';
+
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+const CreatedRoomResponseSchema = z
+  .object({
+    roomId: z.uuid(),
+    hostToken: z.string().regex(TOKEN_PATTERN),
+    inviteUrl: z.url(),
+    inviteExpiresAt: z.iso.datetime(),
+  })
+  .strict();
+
+const JoinedRoomResponseSchema = z
+  .object({
+    roomId: z.uuid(),
+    viewerToken: z.string().regex(TOKEN_PATTERN),
+    actorId: z.uuid(),
+  })
+  .strict();
+
+const ErrorResponseSchema = z.object({ code: z.string() }).strict();
+
+type CreatedRoomResponse = z.infer<typeof CreatedRoomResponseSchema>;
+
+const apps: Awaited<ReturnType<typeof createTestApp>>[] = [];
+
+async function appForTest(options?: Parameters<typeof createTestApp>[0]) {
+  const app = await createTestApp(options);
+  apps.push(app);
+  return app;
+}
+
+async function createRoom(
+  app: Awaited<ReturnType<typeof createTestApp>>,
+): Promise<CreatedRoomResponse> {
+  const response = await app.inject({ method: 'POST', url: '/v1/rooms' });
+  expect(response.statusCode).toBe(201);
+  return CreatedRoomResponseSchema.parse(response.json());
+}
+
+function inviteTokenFrom(inviteUrl: string): string {
+  const token = new URL(inviteUrl).hash.match(/^#token=([A-Za-z0-9_-]+)$/)?.[1];
+  if (!token) throw new Error('Expected invite token in URL fragment');
+  return token;
+}
+
+function fakeToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+});
+
+describe('ConfigSchema', () => {
+  it('applies safe local defaults and accepts unrelated process environment keys', () => {
+    expect(ConfigSchema.parse({ PATH: '/usr/bin' })).toEqual({
+      PORT: 3000,
+      HOST: '127.0.0.1',
+      PUBLIC_BASE_URL: 'http://localhost:3000',
+    });
+  });
+
+  it('coerces a valid string port', () => {
+    expect(ConfigSchema.parse({ PORT: '4321' }).PORT).toBe(4321);
+  });
+
+  it.each(['0', '65536', '1.5', 'not-a-port'])('rejects invalid port %s', (PORT) => {
+    expect(() => ConfigSchema.parse({ PORT })).toThrow(z.ZodError);
+  });
+
+  it.each([
+    'ftp://watch.example',
+    'https://user:password@watch.example',
+    'https://watch.example/#secret',
+    'not-a-url',
+  ])('rejects unsafe public base URL %s', (PUBLIC_BASE_URL) => {
+    expect(() => ConfigSchema.parse({ PUBLIC_BASE_URL })).toThrow(z.ZodError);
+  });
+});
+
+describe('room HTTP routes', () => {
+  it('creates a room without a request body and returns only intended host credentials', async () => {
+    const app = await appForTest();
+
+    const response = await app.inject({ method: 'POST', url: '/v1/rooms' });
+    const room = CreatedRoomResponseSchema.parse(response.json());
+
+    expect(response.statusCode).toBe(201);
+    expect(room.roomId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(room.hostToken).toMatch(TOKEN_PATTERN);
+    expect(room.inviteUrl).toBe(
+      `https://watch.example/join/${room.roomId}#token=${inviteTokenFrom(room.inviteUrl)}`,
+    );
+    expect(room.inviteExpiresAt).toBe('2026-12-04T08:10:00.000Z');
+    expect(response.json()).not.toHaveProperty('viewerInviteToken');
+    expect(Object.keys(response.json())).toEqual([
+      'roomId',
+      'hostToken',
+      'inviteUrl',
+      'inviteExpiresAt',
+    ]);
+    expect(response.body).not.toMatch(/hash/i);
+  });
+
+  it('uses the injected clock and avoids a double slash in invite URLs', async () => {
+    const injectedNow = new Date('2030-01-02T03:04:05.000Z');
+    const app = await appForTest({
+      config: { PUBLIC_BASE_URL: 'https://watch.example/' },
+      now: () => injectedNow,
+    });
+
+    const room = await createRoom(app);
+
+    expect(room.inviteExpiresAt).toBe('2030-01-02T03:14:05.000Z');
+    expect(room.inviteUrl).toContain('https://watch.example/join/');
+    expect(room.inviteUrl).not.toContain('watch.example//join');
+  });
+
+  it('joins once and returns only the intended viewer credential and actor', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: {
+        roomId: room.roomId,
+        inviteToken: inviteTokenFrom(room.inviteUrl),
+      },
+    });
+    const joined = JoinedRoomResponseSchema.parse(response.json());
+
+    expect(response.statusCode).toBe(200);
+    expect(joined.roomId).toBe(room.roomId);
+    expect(joined.viewerToken).toMatch(TOKEN_PATTERN);
+    expect(joined.actorId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(Object.keys(response.json())).toEqual(['roomId', 'viewerToken', 'actorId']);
+    expect(response.body).not.toMatch(/hash|inviteToken|hostToken/i);
+  });
+
+  it('maps invite replay to a stable 409 response', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const payload = {
+      roomId: room.roomId,
+      inviteToken: inviteTokenFrom(room.inviteUrl),
+    };
+    expect((await app.inject({ method: 'POST', url: '/v1/rooms/join', payload })).statusCode).toBe(
+      200,
+    );
+
+    const replay = await app.inject({ method: 'POST', url: '/v1/rooms/join', payload });
+
+    expect(replay.statusCode).toBe(409);
+    expect(ErrorResponseSchema.parse(replay.json())).toEqual({ code: 'INVITE_CONSUMED' });
+  });
+
+  it('maps an expired invite to a stable 410 response using the injected clock', async () => {
+    let now = TEST_NOW;
+    const app = await appForTest({ now: () => now });
+    const room = await createRoom(app);
+    now = new Date(TEST_NOW.getTime() + 10 * 60_000);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: {
+        roomId: room.roomId,
+        inviteToken: inviteTokenFrom(room.inviteUrl),
+      },
+    });
+
+    expect(response.statusCode).toBe(410);
+    expect(ErrorResponseSchema.parse(response.json())).toEqual({ code: 'INVITE_EXPIRED' });
+  });
+
+  it('maps a wrong well-formed invite to a stable 401 response', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: { roomId: room.roomId, inviteToken: fakeToken() },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(ErrorResponseSchema.parse(response.json())).toEqual({ code: 'INVALID_INVITE' });
+  });
+
+  it('maps an unknown room to a stable 404 response', async () => {
+    const app = await appForTest();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: { roomId: randomUUID(), inviteToken: fakeToken() },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(ErrorResponseSchema.parse(response.json())).toEqual({ code: 'ROOM_NOT_FOUND' });
+  });
+
+  it.each([
+    ['invalid UUID', { roomId: 'not-a-uuid', inviteToken: fakeToken() }],
+    ['missing roomId', { inviteToken: fakeToken() }],
+    ['missing inviteToken', { roomId: randomUUID() }],
+    ['extra field', { roomId: randomUUID(), inviteToken: fakeToken(), extra: true }],
+    ['invalid token characters', { roomId: randomUUID(), inviteToken: 'x'.repeat(42) + '+' }],
+    ['short token', { roomId: randomUUID(), inviteToken: 'short' }],
+  ])('rejects %s with a stable 400 response', async (_name, payload) => {
+    const app = await appForTest();
+
+    const response = await app.inject({ method: 'POST', url: '/v1/rooms/join', payload });
+
+    expect(response.statusCode).toBe(400);
+    expect(ErrorResponseSchema.parse(response.json())).toEqual({ code: 'INVALID_REQUEST' });
+  });
+});
