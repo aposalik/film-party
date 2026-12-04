@@ -85,6 +85,11 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         closeSafely(socket, 4408, 'Rate limited');
         return;
       }
+      if (!options.registry.trackPending(roomId, socket)) {
+        options.guard.releaseConnection(connectionIp, socket);
+        closeSafely(socket, 1011, 'Internal error');
+        return;
+      }
 
       let actor: { role: ActorRole } | undefined;
       let authTimer: ReturnType<typeof setTimeout> | undefined;
@@ -116,8 +121,10 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         disposed = true;
         clearAuthTimer();
         options.guard.releaseConnection(connectionIp, socket);
-        if (actor && options.registry.release(roomId, actor.role, socket)) {
-          broadcastPresence();
+        if (actor) {
+          if (options.registry.release(roomId, actor.role, socket)) broadcastPresence();
+        } else {
+          options.registry.releasePending(roomId, socket);
         }
         if (close) closeSafely(socket, close.code, close.reason);
       };

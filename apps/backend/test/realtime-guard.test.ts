@@ -59,6 +59,22 @@ function admit(guard: RealtimeGuard, socket: WebSocket, ip: string, roomId: stri
 }
 
 describe('RealtimeGuard connection admission', () => {
+  it('owns an immutable copy of caller configuration after validation', () => {
+    const supplied = config({ maxConnectionsGlobal: 1, maxConnectionsPerIp: 1 });
+    const guard = new RealtimeGuard({ config: supplied, nowMs: () => 0 });
+    const first = fakeSocket();
+    const second = fakeSocket();
+
+    supplied.maxConnectionsGlobal = 100;
+    supplied.maxConnectionsPerIp = 100;
+    supplied.framePerSocket.messages.capacity = 100_000;
+
+    expect(guard.claimConnection('192.0.2.1', first)).toBe(true);
+    expect(guard.claimConnection('192.0.2.2', second)).toBe(false);
+    expect(Object.isFrozen(DEFAULT_REALTIME_GUARD_CONFIG)).toBe(true);
+    expect(Object.isFrozen(DEFAULT_REALTIME_GUARD_CONFIG.framePerSocket.messages)).toBe(true);
+  });
+
   it('enforces per-IP and global limits and releases identity-safely and idempotently', () => {
     const { guard } = setup({ maxConnectionsGlobal: 2, maxConnectionsPerIp: 1 });
     const first = fakeSocket();

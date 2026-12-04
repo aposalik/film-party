@@ -81,7 +81,7 @@ Host DELETE işlemi oda store'unda atomik olarak `endedAtMs` yazar. Kazanan sonl
 
 Retention sweep varsayılan olarak 60 saniyede bir çalışır, injected clock kullanır ve üst üste binmez. Bitmiş oda kayıtları tam 15 dakika tutulur; kullanılmamış davet ve reconnect expiry kuralları da aynı sweep ile temizlenir. Sweep hataları credential/internal ayrıntı olmadan sabit sınıflandırmayla loglanır.
 
-`SIGINT`/`SIGTERM` kapanışı idempotenttir: timer durdurulur, devam eden sweep beklenir, bağlı client'lara `room.ended {reason:"server-restart"}` gönderilip WebSocket'ler `1012` ile kapatılır ve sonra Fastify kapanır.
+`SIGINT`/`SIGTERM` kapanışı idempotenttir: timer durdurulur, devam eden sweep en fazla 5 saniye beklenir, bağlı client'lara oda başına benzersiz event ID taşıyan `room.ended {reason:"server-restart"}` gönderilip WebSocket'ler `1012` ile kapatılır ve sonra Fastify kapanır. Genel kapanış 10 saniye içinde tamamlanmaz veya `app.close()` hata verirse süreç başarısız (`exitCode=1`) işaretlenir ve kalan HTTP/WebSocket bağlantıları best-effort zorla kapatılır; hata ayrıntıları loglanmaz.
 
 ## Admission ve mevcut sınırlar
 

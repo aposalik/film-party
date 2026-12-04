@@ -1267,7 +1267,9 @@ describe('ConnectionRegistry', () => {
     const stale = fakeSocket({ readyState: WebSocket.CLOSED });
     const current = fakeSocket();
 
+    expect(registry.trackPending('room', stale)).toBe(true);
     expect(registry.claim('room', 'host', stale)).toBe(true);
+    expect(registry.trackPending('room', current)).toBe(true);
     expect(registry.claim('room', 'host', current)).toBe(true);
     expect(registry.release('room', 'host', stale)).toBe(false);
     expect(registry.get('room', 'host')).toBe(current);

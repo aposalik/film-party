@@ -171,6 +171,46 @@ class RejectingSweepStore extends InMemoryRoomStore {
   }
 }
 
+class NeverResolvingSweepStore extends InMemoryRoomStore {
+  readonly sweepCalls: number[] = [];
+
+  override async sweep(nowMs: number): Promise<number> {
+    this.sweepCalls.push(nowMs);
+    return new Promise<number>(() => undefined);
+  }
+}
+
+class GatedAuthenticationStore extends InMemoryRoomStore {
+  readonly started: Promise<void>;
+  #markStarted: () => void = () => undefined;
+  #releaseGate: () => void = () => undefined;
+  #blockNextGet = true;
+  readonly #gate: Promise<void>;
+
+  constructor() {
+    super();
+    this.started = new Promise<void>((resolve) => {
+      this.#markStarted = resolve;
+    });
+    this.#gate = new Promise<void>((resolve) => {
+      this.#releaseGate = resolve;
+    });
+  }
+
+  release(): void {
+    this.#releaseGate();
+  }
+
+  override async get(roomId: string) {
+    if (this.#blockNextGet) {
+      this.#blockNextGet = false;
+      this.#markStarted();
+      await this.#gate;
+    }
+    return super.get(roomId);
+  }
+}
+
 afterEach(async () => {
   vi.useRealTimers();
   for (const socket of sockets.splice(0)) {
@@ -307,6 +347,33 @@ describe('health and host DELETE lifecycle', () => {
     expect((await viewerEnded).payload).toEqual({ reason: 'host-ended' });
     expect(await hostClosed).toEqual({ code: 1000, reason: 'Room ended' });
     expect(await viewerClosed).toEqual({ code: 1000, reason: 'Room ended' });
+    expect(registry.roomCount).toBe(0);
+  });
+
+  it('closes a pending authentication when room termination wins the race', async () => {
+    const store = new GatedAuthenticationStore();
+    const registry = new ConnectionRegistry();
+    const app = await appForTest({ store, registry });
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    const observed: ServerMessage[] = [];
+    socket.on('message', (data) => {
+      observed.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
+    });
+    const closed = nextClose(socket);
+
+    socket.send(clientAuthenticate(room.hostToken));
+    await store.started;
+    expect(await store.endRoom(room.roomId, TEST_NOW.getTime())).toEqual({
+      status: 'ended',
+      endedAtMs: TEST_NOW.getTime(),
+    });
+    expect(registry.closeRoom(room.roomId, serverEndedEvent('host-ended'))).toBe(1);
+    expect(await closed).toEqual({ code: 1000, reason: 'Room ended' });
+
+    store.release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(observed).toEqual([]);
     expect(registry.roomCount).toBe(0);
   });
 
@@ -464,8 +531,11 @@ describe('ConnectionRegistry lifecycle closure', () => {
     const host = fakeSocket();
     const viewer = fakeSocket();
     const other = fakeSocket();
+    registry.trackPending('target', host);
     registry.claim('target', 'host', host);
+    registry.trackPending('target', viewer);
     registry.claim('target', 'viewer', viewer);
+    registry.trackPending('other', other);
     registry.claim('other', 'host', other);
     const event = serverEndedEvent('host-ended');
 
@@ -489,18 +559,28 @@ describe('ConnectionRegistry lifecycle closure', () => {
     const registry = new ConnectionRegistry();
     const first = fakeSocket();
     const second = fakeSocket();
+    registry.trackPending('one', first);
     registry.claim('one', 'host', first);
+    registry.trackPending('two', second);
     registry.claim('two', 'viewer', second);
-    const event = serverEndedEvent('server-restart');
+    const events = new Map<string, ServerMessage>();
 
-    expect(registry.closeAll(event)).toBe(2);
+    expect(
+      registry.closeAll((roomId) => {
+        const event = serverEndedEvent('server-restart');
+        events.set(roomId, event);
+        return event;
+      }),
+    ).toBe(2);
+    expect(first.send).toHaveBeenCalledWith(JSON.stringify(events.get('one')));
+    expect(second.send).toHaveBeenCalledWith(JSON.stringify(events.get('two')));
+    expect(events.get('one')?.eventId).not.toBe(events.get('two')?.eventId);
     for (const socket of [first, second]) {
       expect(socket.send).toHaveBeenCalledOnce();
-      expect(socket.send).toHaveBeenCalledWith(JSON.stringify(event));
       expect(socket.close).toHaveBeenCalledWith(1012, 'Service restart');
     }
     expect(registry.roomCount).toBe(0);
-    expect(registry.closeAll(event)).toBe(0);
+    expect(registry.closeAll(serverEndedEvent('server-restart'))).toBe(0);
   });
 });
 
@@ -570,6 +650,43 @@ describe('retention scheduler and application shutdown', () => {
     expect(closed).toBe(true);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(store.sweepCalls).toHaveLength(1);
+    apps.splice(apps.indexOf(app), 1);
+  });
+
+  it('bounds shutdown wait for a never-resolving sweep and still closes clients', async () => {
+    const capture = logCapture();
+    const store = new NeverResolvingSweepStore();
+    const registry = new ConnectionRegistry();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store,
+      registry,
+      now: () => TEST_NOW,
+      loggerStream: capture.stream,
+      sweepIntervalMs: 10,
+      shutdownSweepTimeoutMs: 20,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+    await vi.waitFor(() => expect(store.sweepCalls).toHaveLength(1), { timeout: 500 });
+    const ended = nextMessageOfType(socket, 'room.ended');
+    const closed = nextClose(socket);
+
+    await expect(
+      Promise.race([
+        app.close(),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('app.close timed out')), 500),
+        ),
+      ]),
+    ).resolves.toBeUndefined();
+
+    expect((await ended).payload).toEqual({ reason: 'server-restart' });
+    expect(await closed).toEqual({ code: 1012, reason: 'Service restart' });
+    expect(registry.roomCount).toBe(0);
+    expect(capture.read()).toContain('RoomSweepShutdownTimeout');
     apps.splice(apps.indexOf(app), 1);
   });
 

@@ -1040,8 +1040,10 @@ git commit -m "fix(backend): rate limit realtime relays"
 - Modify: `apps/backend/src/realtime/room-socket.ts`
 - Modify: `apps/backend/test/helpers/test-app.ts`
 - Create: `apps/backend/src/http/http-guard.ts`
+- Create: `apps/backend/src/shutdown.ts`
 - Create: `apps/backend/test/http-guard.test.ts`
 - Create: `apps/backend/test/lifecycle.test.ts`
+- Create: `apps/backend/test/shutdown.test.ts`
 - Create: `docs/control-plane-development.md`
 - Create: `.env.example`
 
@@ -1057,17 +1059,17 @@ Health ve DELETE route'larının `404` döndüğü; `RoomService.endRoom`, `Conn
 
 `DELETE /v1/rooms/:roomId` strict UUID ve exact `Bearer <base64url>` parsing kullanır. Eksik/bozuk/geçersiz/bilinmeyen/bitmiş oda credential denemeleri enumeration yapmadan `401 UNAUTHORIZED`, viewer `403 HOST_REQUIRED`, host başarıyla `204` alır. Başarıda şema-geçerli `room.ended {reason:'host-ended'}` gönderilir ve oda socket'leri temiz kapanır.
 
-`ConnectionRegistry.closeRoom/closeAll`, close callback'lerinden önce ownership map'lerini temizler; best-effort tek event gönderir, güvenli close/terminate yapar ve kapatılan socket sayısını döndürür. Shutdown kapanışı `server-restart` ve `1012` kullanır.
+`ConnectionRegistry`, authentication bekleyen socket'leri de oda bazında izler; claim yalnızca hâlâ kayıtlı pending socket'i role atomik geçirir. `closeRoom/closeAll`, pending ve authenticated socket union'ını close callback'lerinden önce ownership map'lerinden temizler; yalnız authenticated role event gönderir, güvenli close/terminate yapar ve kapatılan socket sayısını döndürür. Böylece DELETE ile yarışan geç authentication bitmiş odaya claim olamaz. Shutdown kapanışı oda başına benzersiz event ID, `server-restart` ve `1012` kullanır.
 
 - [x] **Step 4: Health, retention scheduler ve graceful shutdown ekle**
 
-`GET /health` yalnızca `{status:'ok', protocolVersion:1}` ve `Cache-Control: no-store` döner. Varsayılan 60 saniyelik unref timer injected `now()` ile sweep yapar, overlap'i atlar ve rejection'ı raw hata olmadan sabit sınıflandırmayla loglar. `preClose`, timer'ı durdurur, in-flight sweep'i bekler ve tüm socket'leri kapatır.
+`GET /health` yalnızca `{status:'ok', protocolVersion:1}` ve `Cache-Control: no-store` döner. Varsayılan 60 saniyelik unref timer injected `now()` ile sweep yapar, overlap'i atlar ve rejection'ı raw hata olmadan sabit sınıflandırmayla loglar. `preClose`, timer'ı durdurur; in-flight sweep'i production'da en fazla 5 saniye bekler, timeout'u güvenli sınıflandırmayla loglayıp socket kapanışına devam eder.
 
-`server.ts`, varsa root `.env` dosyasını Node 22 built-in API ile (`INIT_CWD` dahil) yükler, config'i doğrular ve `SIGINT`/`SIGTERM` için idempotent `app.close()` çalıştırır.
+`server.ts`, varsa root `.env` dosyasını Node 22 built-in API ile (`INIT_CWD` dahil) yükler ve config'i doğrular. Test edilebilir shutdown controller, `SIGINT`/`SIGTERM` için tek promise kullanır; `app.close()` rejection veya 10 saniyelik timeout durumunda nonzero exit status işaretler ve kalan HTTP/WebSocket bağlantılarını best-effort zorla kapatır.
 
 - [x] **Step 5: HTTP lifecycle admission hardening ekle**
 
-Create/join/delete action'ları için bağımsız per-IP ve global token bucket'lar, injected clock ve bounded LRU IP map eklendi. Limit route seviyesinde `429 {code:'RATE_LIMITED'}` döner. Yapı single-process memory kapsamındadır ve dokümante edilmiştir.
+Create/join/delete action'ları için bağımsız per-IP ve global token bucket'lar, injected clock ve bounded LRU IP map eklendi. Limit route seviyesinde `429 {code:'RATE_LIMITED'}` döner. HTTP ve realtime guard constructor'ları caller config'ini deep-copy eder; exported default config'ler deep-freeze edilmiştir, sonradan mutasyonla limit bypass edilemez. Yapı single-process memory kapsamındadır ve dokümante edilmiştir.
 
 - [x] **Step 6: Türkçe operatör dokümantasyonu ve örnek env ekle**
 

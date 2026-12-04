@@ -11,7 +11,37 @@ export interface HttpGuardConfig {
   global: Record<HttpLifecycleAction, HttpTokenBucketLimit>;
 }
 
-export const DEFAULT_HTTP_GUARD_CONFIG: HttpGuardConfig = {
+function cloneLimit(limit: HttpTokenBucketLimit): HttpTokenBucketLimit {
+  return { capacity: limit.capacity, refillPerSecond: limit.refillPerSecond };
+}
+
+function cloneConfig(config: HttpGuardConfig): HttpGuardConfig {
+  return {
+    maxIpEntries: config.maxIpEntries,
+    perIp: {
+      create: cloneLimit(config.perIp.create),
+      join: cloneLimit(config.perIp.join),
+      delete: cloneLimit(config.perIp.delete),
+    },
+    global: {
+      create: cloneLimit(config.global.create),
+      join: cloneLimit(config.global.join),
+      delete: cloneLimit(config.global.delete),
+    },
+  };
+}
+
+function deepFreezeConfig(config: HttpGuardConfig): HttpGuardConfig {
+  for (const scope of [config.perIp, config.global]) {
+    Object.freeze(scope.create);
+    Object.freeze(scope.join);
+    Object.freeze(scope.delete);
+    Object.freeze(scope);
+  }
+  return Object.freeze(config);
+}
+
+export const DEFAULT_HTTP_GUARD_CONFIG: HttpGuardConfig = deepFreezeConfig({
   maxIpEntries: 10_000,
   perIp: {
     create: { capacity: 20, refillPerSecond: 0.2 },
@@ -23,7 +53,7 @@ export const DEFAULT_HTTP_GUARD_CONFIG: HttpGuardConfig = {
     join: { capacity: 6_000, refillPerSecond: 100 },
     delete: { capacity: 3_000, refillPerSecond: 50 },
   },
-};
+});
 
 interface HttpGuardOptions {
   config?: HttpGuardConfig;
@@ -31,14 +61,15 @@ interface HttpGuardOptions {
 }
 
 class TokenBucket {
+  readonly #capacity: number;
+  readonly #refillPerSecond: number;
   #tokens: number;
   #lastRefillMs: number;
 
-  constructor(
-    private readonly limit: HttpTokenBucketLimit,
-    nowMs: number,
-  ) {
-    this.#tokens = limit.capacity;
+  constructor(limit: HttpTokenBucketLimit, nowMs: number) {
+    this.#capacity = limit.capacity;
+    this.#refillPerSecond = limit.refillPerSecond;
+    this.#tokens = this.#capacity;
     this.#lastRefillMs = nowMs;
   }
 
@@ -56,8 +87,8 @@ class TokenBucket {
     if (elapsedMs === 0) return;
     this.#lastRefillMs = nowMs;
     this.#tokens = Math.min(
-      this.limit.capacity,
-      this.#tokens + (elapsedMs / 1_000) * this.limit.refillPerSecond,
+      this.#capacity,
+      this.#tokens + (elapsedMs / 1_000) * this.#refillPerSecond,
     );
   }
 }
@@ -91,7 +122,7 @@ export class HttpGuard {
   readonly #ips = new Map<string, ActionBuckets>();
 
   constructor(options: HttpGuardOptions = {}) {
-    this.#config = options.config ?? DEFAULT_HTTP_GUARD_CONFIG;
+    this.#config = cloneConfig(options.config ?? DEFAULT_HTTP_GUARD_CONFIG);
     this.#nowMs = options.nowMs ?? Date.now;
     if (!Number.isInteger(this.#config.maxIpEntries) || this.#config.maxIpEntries <= 0) {
       throw new Error('maxIpEntries must be a positive integer');

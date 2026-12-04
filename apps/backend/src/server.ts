@@ -4,6 +4,9 @@ import { loadEnvFile } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from './app.js';
 import { ConfigSchema } from './config.js';
+import { createShutdownController } from './shutdown.js';
+
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 function loadRootEnvironment(): void {
   const moduleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -27,25 +30,42 @@ const app = buildApp(config);
 
 await app.listen({ host: config.HOST, port: config.PORT });
 
-let shutdownPromise: Promise<void> | undefined;
-const handleSignal = () => {
-  void shutdown();
-};
+const controller = createShutdownController({
+  close: () => app.close(),
+  forceClose: () => {
+    for (const client of app.websocketServer.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // The WebSocket is already terminal.
+      }
+    }
+    app.server.closeAllConnections();
+    try {
+      app.server.close(() => undefined);
+    } catch {
+      // The HTTP server may already be closed.
+    }
+  },
+  markFailed: () => {
+    process.exitCode = 1;
+  },
+  logFailure: (errorName) => {
+    app.log.error({ errorName }, 'application shutdown failed');
+  },
+  timeoutMs: SHUTDOWN_TIMEOUT_MS,
+});
 
-function shutdown(): Promise<void> {
-  if (!shutdownPromise) {
-    shutdownPromise = app
-      .close()
-      .catch(() => {
-        app.log.error({ errorName: 'ShutdownError' }, 'application shutdown failed');
-      })
-      .finally(() => {
-        process.off('SIGINT', handleSignal);
-        process.off('SIGTERM', handleSignal);
-      });
-  }
-  return shutdownPromise;
-}
+let listenersRemoved = false;
+const removeSignalListeners = () => {
+  if (listenersRemoved) return;
+  listenersRemoved = true;
+  process.off('SIGINT', handleSignal);
+  process.off('SIGTERM', handleSignal);
+};
+const handleSignal = () => {
+  void controller.shutdown().finally(removeSignalListeners);
+};
 
 process.on('SIGINT', handleSignal);
 process.on('SIGTERM', handleSignal);

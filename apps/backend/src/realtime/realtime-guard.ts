@@ -25,12 +25,50 @@ export interface RealtimeGuardConfig {
 
 const MEBIBYTE = 1024 * 1024;
 
+function cloneScalar(limit: ScalarTokenBucketLimit): ScalarTokenBucketLimit {
+  return { capacity: limit.capacity, refillPerSecond: limit.refillPerSecond };
+}
+
+function cloneLimit(limit: TokenBucketLimit): TokenBucketLimit {
+  return { messages: cloneScalar(limit.messages), bytes: cloneScalar(limit.bytes) };
+}
+
+function cloneConfig(config: RealtimeGuardConfig): RealtimeGuardConfig {
+  return {
+    maxConnectionsGlobal: config.maxConnectionsGlobal,
+    maxConnectionsPerIp: config.maxConnectionsPerIp,
+    maxRoomEntries: config.maxRoomEntries,
+    framePerSocket: cloneLimit(config.framePerSocket),
+    framePerRoom: cloneLimit(config.framePerRoom),
+    frameGlobal: cloneLimit(config.frameGlobal),
+    signalingPerSocket: cloneLimit(config.signalingPerSocket),
+    chatPerSocket: cloneLimit(config.chatPerSocket),
+    playbackPerSocket: cloneLimit(config.playbackPerSocket),
+  };
+}
+
+function deepFreezeConfig(config: RealtimeGuardConfig): RealtimeGuardConfig {
+  for (const limit of [
+    config.framePerSocket,
+    config.framePerRoom,
+    config.frameGlobal,
+    config.signalingPerSocket,
+    config.chatPerSocket,
+    config.playbackPerSocket,
+  ]) {
+    Object.freeze(limit.messages);
+    Object.freeze(limit.bytes);
+    Object.freeze(limit);
+  }
+  return Object.freeze(config);
+}
+
 /**
  * Defaults allow one maximum-size SDP plus normal ICE/control headroom while
  * bounding sustained work. Signaling is intentionally more generous than chat
  * and playback because ICE trickle can legitimately burst.
  */
-export const DEFAULT_REALTIME_GUARD_CONFIG: RealtimeGuardConfig = {
+export const DEFAULT_REALTIME_GUARD_CONFIG: RealtimeGuardConfig = deepFreezeConfig({
   maxConnectionsGlobal: 1_000,
   maxConnectionsPerIp: 32,
   maxRoomEntries: 1_000,
@@ -58,7 +96,7 @@ export const DEFAULT_REALTIME_GUARD_CONFIG: RealtimeGuardConfig = {
     messages: { capacity: 60, refillPerSecond: 10 },
     bytes: { capacity: 256 * 1024, refillPerSecond: 32 * 1024 },
   },
-};
+});
 
 interface RealtimeGuardOptions {
   config?: RealtimeGuardConfig;
@@ -72,9 +110,9 @@ class DualTokenBucket {
   #lastRefillMs: number;
 
   constructor(limit: TokenBucketLimit, nowMs: number) {
-    this.#limit = limit;
-    this.#messageTokens = limit.messages.capacity;
-    this.#byteTokens = limit.bytes.capacity;
+    this.#limit = cloneLimit(limit);
+    this.#messageTokens = this.#limit.messages.capacity;
+    this.#byteTokens = this.#limit.bytes.capacity;
     this.#lastRefillMs = nowMs;
   }
 
@@ -146,7 +184,7 @@ export class RealtimeGuard {
   #activeConnections = 0;
 
   constructor(options: RealtimeGuardOptions = {}) {
-    this.#config = options.config ?? DEFAULT_REALTIME_GUARD_CONFIG;
+    this.#config = cloneConfig(options.config ?? DEFAULT_REALTIME_GUARD_CONFIG);
     this.#nowMs = options.nowMs ?? Date.now;
     assertPositiveInteger(this.#config.maxConnectionsGlobal, 'maxConnectionsGlobal');
     assertPositiveInteger(this.#config.maxConnectionsPerIp, 'maxConnectionsPerIp');

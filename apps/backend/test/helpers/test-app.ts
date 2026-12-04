@@ -17,6 +17,7 @@ interface TestAppOptions {
   now?: () => Date;
   socketAuthTimeoutMs?: number;
   sweepIntervalMs?: number | false;
+  shutdownSweepTimeoutMs?: number;
 }
 
 export async function createTestApp(options: TestAppOptions = {}): Promise<FastifyInstance> {
@@ -30,6 +31,9 @@ export async function createTestApp(options: TestAppOptions = {}): Promise<Fasti
     logger: false,
     now: options.now ?? (() => TEST_NOW),
     sweepIntervalMs: options.sweepIntervalMs ?? false,
+    ...(options.shutdownSweepTimeoutMs === undefined
+      ? {}
+      : { shutdownSweepTimeoutMs: options.shutdownSweepTimeoutMs }),
     ...(options.registry ? { registry: options.registry } : {}),
     ...(options.realtimeGuard ? { realtimeGuard: options.realtimeGuard } : {}),
     ...(options.httpGuard ? { httpGuard: options.httpGuard } : {}),

@@ -73,6 +73,25 @@ describe('HttpGuard', () => {
     expect(guard.stats().ipEntries).toBe(2);
   });
 
+  it('owns an immutable copy of caller configuration after validation', () => {
+    const supplied = config({
+      perIp: {
+        create: { capacity: 1, refillPerSecond: 0 },
+        join: { capacity: 3, refillPerSecond: 1 },
+        delete: { capacity: 3, refillPerSecond: 1 },
+      },
+    });
+    const guard = new HttpGuard({ config: supplied, nowMs: () => 0 });
+
+    supplied.perIp.create.capacity = 1_000;
+    supplied.perIp.create.refillPerSecond = 1_000;
+
+    expect(guard.allow('192.0.2.50', 'create')).toBe(true);
+    expect(guard.allow('192.0.2.50', 'create')).toBe(false);
+    expect(Object.isFrozen(DEFAULT_HTTP_GUARD_CONFIG)).toBe(true);
+    expect(Object.isFrozen(DEFAULT_HTTP_GUARD_CONFIG.perIp.create)).toBe(true);
+  });
+
   it('validates unsafe bucket and map configuration', () => {
     expect(
       () =>

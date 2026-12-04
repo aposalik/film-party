@@ -40,6 +40,7 @@ interface LogStream {
 
 const MAX_INBOUND_PAYLOAD_BYTES = 1_100_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_SHUTDOWN_SWEEP_TIMEOUT_MS = 5_000;
 
 export interface BuildAppDependencies {
   store?: RoomStore;
@@ -50,6 +51,7 @@ export interface BuildAppDependencies {
   now?: () => Date;
   socketAuthTimeoutMs?: number;
   sweepIntervalMs?: number | false;
+  shutdownSweepTimeoutMs?: number;
   logger?: false;
   loggerStream?: LogStream;
 }
@@ -73,9 +75,14 @@ export function buildApp(
   const httpGuard = dependencies.httpGuard ?? new HttpGuard({ nowMs: () => now().getTime() });
   const roomService = new RoomService(store, tokens, now);
   const sweepIntervalMs = dependencies.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+  const shutdownSweepTimeoutMs =
+    dependencies.shutdownSweepTimeoutMs ?? DEFAULT_SHUTDOWN_SWEEP_TIMEOUT_MS;
 
   if (sweepIntervalMs !== false && (!Number.isFinite(sweepIntervalMs) || sweepIntervalMs <= 0)) {
     throw new Error('sweepIntervalMs must be positive or false');
+  }
+  if (!Number.isFinite(shutdownSweepTimeoutMs) || shutdownSweepTimeoutMs <= 0) {
+    throw new Error('shutdownSweepTimeoutMs must be positive');
   }
 
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -154,8 +161,25 @@ export function buildApp(
   app.addHook('preClose', async () => {
     if (sweepTimer) clearInterval(sweepTimer);
     sweepTimer = undefined;
-    await inFlightSweep;
-    registry.closeAll(
+
+    if (inFlightSweep) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const completed = await Promise.race([
+        inFlightSweep.then(() => true),
+        new Promise<false>((resolve) => {
+          timeout = setTimeout(() => resolve(false), shutdownSweepTimeoutMs);
+        }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      if (!completed) {
+        app.log.error(
+          { errorName: 'RoomSweepShutdownTimeout' },
+          'room retention sweep shutdown wait timed out',
+        );
+      }
+    }
+
+    registry.closeAll(() =>
       serverEvent(
         {
           type: 'room.ended',
