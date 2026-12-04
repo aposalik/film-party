@@ -276,18 +276,84 @@ describe('RoomService', () => {
     expect(seen.has(newestCommandId)).toBe(true);
   });
 
-  it('accepts only the next host state revision', async () => {
+  it('atomically appends concurrent host and viewer chat without losing either', async () => {
+    const { service } = setup();
+    const created = await service.createRoom('https://watch.example');
+
+    const [hostMessage, viewerMessage] = await Promise.all([
+      service.appendChat(created.roomId, 'host', 'host message'),
+      service.appendChat(created.roomId, 'viewer', 'viewer message'),
+    ]);
+
+    expect((await service.requireRoom(created.roomId)).chat).toEqual([
+      hostMessage,
+      viewerMessage,
+    ]);
+  });
+
+  it('retains the newest one hundred chat records with exact validated text', async () => {
+    const { service } = setup();
+    const created = await service.createRoom('https://watch.example');
+
+    for (let index = 0; index < 101; index += 1) {
+      await service.appendChat(created.roomId, index % 2 === 0 ? 'host' : 'viewer', `message-${index}`);
+    }
+
+    const chat = (await service.requireRoom(created.roomId)).chat;
+    expect(chat).toHaveLength(100);
+    expect(chat[0]?.text).toBe('message-1');
+    expect(chat.at(-1)?.text).toBe('message-100');
+  });
+
+  it('deep-clones chat records across save, get, and atomic append results', async () => {
+    const { service, store } = setup();
+    const created = await service.createRoom('https://watch.example');
+    const appended = await service.appendChat(created.roomId, 'host', 'immutable');
+    appended.text = 'mutated append result';
+
+    const firstRead = await store.get(created.roomId);
+    if (!firstRead) throw new Error('room missing in test setup');
+    firstRead.chat[0]!.text = 'mutated read';
+    firstRead.chat.push({
+      messageId: crypto.randomUUID(),
+      from: 'viewer',
+      text: 'injected',
+      createdAt: START.toISOString(),
+    });
+
+    const secondRead = await store.get(created.roomId);
+    expect(secondRead?.chat).toEqual([
+      expect.objectContaining({ from: 'host', text: 'immutable' }),
+    ]);
+
+    if (!secondRead) throw new Error('room missing in test setup');
+    await store.save(secondRead);
+    secondRead.chat[0]!.text = 'mutated after save';
+    expect((await store.get(created.roomId))?.chat[0]?.text).toBe('immutable');
+  });
+
+  it('accepts only the next host state revision and returns authoritative state on rejection', async () => {
     const { service } = setup();
     const created = await service.createRoom('https://watch.example');
     const current = (await service.requireRoom(created.roomId)).latestPlayback;
     const accepted = nextState(current);
 
-    await expect(service.applyHostState(created.roomId, accepted)).resolves.toEqual(accepted);
-    await expectDomainError(service.applyHostState(created.roomId, accepted), 'INVALID_REVISION');
-    await expectDomainError(
+    await expect(service.applyHostState(created.roomId, accepted)).resolves.toEqual({
+      applied: true,
+      state: accepted,
+    });
+    await expect(service.applyHostState(created.roomId, accepted)).resolves.toEqual({
+      applied: false,
+      reason: 'INVALID_REVISION',
+      state: accepted,
+    });
+    await expect(
       service.applyHostState(created.roomId, nextState(accepted, accepted.revision + 2)),
-      'INVALID_REVISION',
-    );
+    ).resolves.toEqual({
+      applied: false,
+      reason: 'INVALID_REVISION',
+      state: accepted,
+    });
   });
 
   it('atomically applies one of two concurrent host states for the same next revision', async () => {
@@ -302,18 +368,19 @@ describe('RoomService', () => {
       service.applyHostState(created.roomId, paused),
     ]);
 
-    const fulfilled = results.filter(
-      (result): result is PromiseFulfilledResult<PlaybackState> => result.status === 'fulfilled',
+    const applied = results.filter(
+      (result) => result.status === 'fulfilled' && result.value.applied,
     );
     const rejected = results.filter(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
+      (result) => result.status === 'fulfilled' && !result.value.applied,
     );
-    expect(fulfilled).toHaveLength(1);
+    expect(applied).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect(rejected[0]?.reason).toBeInstanceOf(RoomDomainError);
-    expect(rejected[0]?.reason).toMatchObject({ code: 'INVALID_REVISION' });
+    if (applied[0]?.status !== 'fulfilled' || !applied[0].value.applied) {
+      throw new Error('expected one applied host state');
+    }
     expect((await service.requireRoom(created.roomId)).latestPlayback).toEqual(
-      fulfilled[0]?.value,
+      applied[0].value.state,
     );
   });
 

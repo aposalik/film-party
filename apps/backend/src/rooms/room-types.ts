@@ -15,8 +15,16 @@ export interface RoomRecord {
   reconnectExpiresAtMs: number | null;
   latestPlayback: PlaybackState;
   seenCommandIds: Set<string>;
+  chat: ChatRecord[];
   createdAtMs: number;
   endedAtMs: number | null;
+}
+
+export interface ChatRecord {
+  messageId: string;
+  from: ActorRole;
+  text: string;
+  createdAt: string;
 }
 
 export interface CreatedRoom {
@@ -47,5 +55,9 @@ export type ViewerCommandResult =
       reason: ViewerCommandRejectionReason;
       state: PlaybackState;
     };
+
+export type HostStateResult =
+  | { applied: true; state: PlaybackState }
+  | { applied: false; reason: 'INVALID_REVISION'; state: PlaybackState };
 
 export type { PlaybackCommand, PlaybackState };

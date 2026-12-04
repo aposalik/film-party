@@ -1,12 +1,14 @@
 import { timingSafeEqual } from 'node:crypto';
 import type {
   AcceptViewerCommandResult,
+  AppendChatInput,
+  AppendChatResult,
   ApplyHostStateResult,
   ConsumeInviteInput,
   ConsumeInviteResult,
   RoomStore,
 } from './room-store.js';
-import { MAX_SEEN_COMMAND_IDS } from './room-store.js';
+import { MAX_CHAT_RECORDS, MAX_SEEN_COMMAND_IDS } from './room-store.js';
 import type { PlaybackCommand, PlaybackState, RoomRecord } from './room-types.js';
 
 const SHA_256_HEX_PATTERN = /^[a-f0-9]{64}$/;
@@ -17,6 +19,7 @@ function cloneRecord(record: RoomRecord): RoomRecord {
     ...record,
     latestPlayback: { ...record.latestPlayback },
     seenCommandIds: new Set(record.seenCommandIds),
+    chat: record.chat.map((message) => ({ ...message })),
   };
 }
 
@@ -63,15 +66,34 @@ export class InMemoryRoomStore implements RoomStore {
     }
 
     const consumed: RoomRecord = {
-      ...stored,
+      ...cloneRecord(stored),
       viewerActorId: input.viewerActorId,
       viewerTokenHash: input.viewerTokenHash,
       inviteTokenHash: null,
-      seenCommandIds: new Set(stored.seenCommandIds),
-      latestPlayback: { ...stored.latestPlayback },
     };
     this.#rooms.set(input.roomId, consumed);
     return { status: 'consumed', record: cloneRecord(consumed) };
+  }
+
+  async appendChat(input: AppendChatInput): Promise<AppendChatResult> {
+    // Keep append and retention in one synchronous turn. Redis implementations
+    // must preserve this contract with a transaction, Lua script, or CAS.
+    const stored = this.#rooms.get(input.roomId);
+    if (!stored || stored.endedAtMs !== null) return { status: 'not-found' };
+
+    const message = {
+      messageId: input.messageId,
+      from: input.from,
+      text: input.text,
+      createdAt: input.createdAt,
+    };
+    const updated = cloneRecord(stored);
+    updated.chat.push(message);
+    if (updated.chat.length > MAX_CHAT_RECORDS) {
+      updated.chat.splice(0, updated.chat.length - MAX_CHAT_RECORDS);
+    }
+    this.#rooms.set(input.roomId, updated);
+    return { status: 'appended', message: { ...message } };
   }
 
   async acceptViewerCommand(
@@ -108,7 +130,7 @@ export class InMemoryRoomStore implements RoomStore {
     const stored = this.#rooms.get(roomId);
     if (!stored || stored.endedAtMs !== null) return { status: 'not-found' };
     if (state.revision !== stored.latestPlayback.revision + 1) {
-      return { status: 'invalid-revision' };
+      return { status: 'invalid-revision', state: { ...stored.latestPlayback } };
     }
 
     const updated = cloneRecord(stored);

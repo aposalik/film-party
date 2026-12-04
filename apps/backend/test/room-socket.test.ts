@@ -135,6 +135,20 @@ class FailingAuthenticationStore extends InMemoryRoomStore {
   }
 }
 
+class FailingSignalRegistry extends ConnectionRegistry {
+  override send(socket: WebSocket, message: ServerMessage): boolean {
+    if (message.type.startsWith('signal.')) return false;
+    return super.send(socket, message);
+  }
+}
+
+class FailingPlaybackCommandRegistry extends ConnectionRegistry {
+  override send(socket: WebSocket, message: ServerMessage): boolean {
+    if (message.type === 'playback.command') return false;
+    return super.send(socket, message);
+  }
+}
+
 class BlockingAuthenticationStore extends InMemoryRoomStore {
   getCalls = 0;
 
@@ -406,6 +420,398 @@ describe('room WebSocket sessions', () => {
       payload: { code: 'MESSAGE_NOT_ENABLED', message: 'Message not enabled' },
     });
     expect(viewerObserver).not.toHaveBeenCalled();
+  });
+
+  it('relays signaling only to the opposite role and never echoes signaling contents', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+
+    const viewerObserved: ServerMessage[] = [];
+    const observeViewer = (data: WebSocket.RawData) => {
+      viewerObserved.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
+    };
+    viewerSocket.on('message', observeViewer);
+    const offerOnHost = nextServerMessages(hostSocket);
+    viewerSocket.send(
+      JSON.stringify(clientMessage('signal.offer', { sdp: 'PRIVATE_VIEWER_OFFER' })),
+    );
+    expect((await offerOnHost)[0]).toMatchObject({
+      type: 'signal.offer',
+      payload: { from: 'viewer', sdp: 'PRIVATE_VIEWER_OFFER' },
+    });
+    expect(viewerObserved).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'signal.offer' })]),
+    );
+
+    const hostObserved: ServerMessage[] = [];
+    const observeHost = (data: WebSocket.RawData) => {
+      hostObserved.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
+    };
+    hostSocket.on('message', observeHost);
+    const answerOnViewer = nextServerMessages(viewerSocket);
+    hostSocket.send(
+      JSON.stringify(clientMessage('signal.answer', { sdp: 'PRIVATE_HOST_ANSWER' })),
+    );
+    expect((await answerOnViewer)[0]).toMatchObject({
+      type: 'signal.answer',
+      payload: { from: 'host', sdp: 'PRIVATE_HOST_ANSWER' },
+    });
+    expect(hostObserved).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'signal.answer' })]),
+    );
+
+    const iceOnHost = nextServerMessages(hostSocket);
+    viewerSocket.send(
+      JSON.stringify(
+        clientMessage('signal.ice', {
+          candidate: 'PRIVATE_ICE',
+          sdpMid: 'video',
+          sdpMLineIndex: 0,
+        }),
+      ),
+    );
+    expect((await iceOnHost)[0]).toMatchObject({
+      type: 'signal.ice',
+      payload: {
+        from: 'viewer',
+        candidate: 'PRIVATE_ICE',
+        sdpMid: 'video',
+        sdpMLineIndex: 0,
+      },
+    });
+
+    viewerSocket.off('message', observeViewer);
+    hostSocket.off('message', observeHost);
+  });
+
+  it('returns PEER_UNAVAILABLE without echoing signaling payload when the peer is absent', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const response = nextServerMessages(hostSocket);
+
+    hostSocket.send(
+      JSON.stringify(clientMessage('signal.offer', { sdp: 'SECRET_SDP_MUST_NOT_ECHO' })),
+    );
+
+    const [error] = await response;
+    expect(error).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'PEER_UNAVAILABLE', message: 'Peer unavailable' },
+    });
+    expect(JSON.stringify(error)).not.toContain('SECRET_SDP_MUST_NOT_ECHO');
+  });
+
+  it('returns PEER_UNAVAILABLE without payload leakage when peer send fails', async () => {
+    const app = await appForTest({ registry: new FailingSignalRegistry() });
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const response = nextServerMessages(viewerSocket);
+
+    viewerSocket.send(
+      JSON.stringify(clientMessage('signal.answer', { sdp: 'FAILED_SEND_SECRET_SDP' })),
+    );
+
+    const [error] = await response;
+    expect(error).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'PEER_UNAVAILABLE', message: 'Peer unavailable' },
+    });
+    expect(JSON.stringify(error)).not.toContain('FAILED_SEND_SECRET_SDP');
+  });
+
+  it('returns PEER_UNAVAILABLE after the opposite role disconnects', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const disconnectedPresence = nextServerMessages(hostSocket);
+    const closed = nextClose(viewerSocket);
+    viewerSocket.close();
+    await closed;
+    await disconnectedPresence;
+    const response = nextServerMessages(hostSocket);
+
+    hostSocket.send(
+      JSON.stringify(clientMessage('signal.ice', {
+        candidate: 'DISCONNECTED_PEER_CANDIDATE',
+        sdpMid: null,
+        sdpMLineIndex: null,
+      })),
+    );
+
+    const [error] = await response;
+    expect(error).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'PEER_UNAVAILABLE', message: 'Peer unavailable' },
+    });
+    expect(JSON.stringify(error)).not.toContain('DISCONNECTED_PEER_CANDIDATE');
+  });
+
+  it('broadcasts trimmed chat to both participants including the sender', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const hostChat = nextServerMessages(hostSocket);
+    const viewerChat = nextServerMessages(viewerSocket);
+
+    viewerSocket.send(
+      JSON.stringify(clientMessage('chat.send', { text: '  validated chat  ' })),
+    );
+
+    for (const message of [(await hostChat)[0], (await viewerChat)[0]]) {
+      expect(message).toMatchObject({
+        type: 'chat.message',
+        payload: { from: 'viewer', text: 'validated chat', createdAt: TEST_NOW.toISOString() },
+      });
+    }
+  });
+
+  it('returns generic ROOM_NOT_FOUND and keeps the socket open when chat room becomes unavailable', async () => {
+    const store = new InMemoryRoomStore();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store,
+      now: () => TEST_NOW,
+      logger: false,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+    const record = await store.get(room.roomId);
+    if (!record) throw new Error('room missing in test setup');
+    record.endedAtMs = TEST_NOW.getTime();
+    await store.save(record);
+    const response = nextServerMessages(socket);
+
+    socket.send(JSON.stringify(clientMessage('chat.send', { text: 'PRIVATE_CHAT' })));
+
+    const [error] = await response;
+    expect(error).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'ROOM_NOT_FOUND', message: 'Room not found' },
+    });
+    expect(JSON.stringify(error)).not.toContain('PRIVATE_CHAT');
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('forbids host commands and viewer states without mutation or relay', async () => {
+    const store = new InMemoryRoomStore();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store,
+      now: () => TEST_NOW,
+      logger: false,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const viewerObserved = vi.fn();
+    viewerSocket.on('message', viewerObserved);
+    const hostError = nextServerMessages(hostSocket);
+    const forbiddenCommand = {
+      commandId: randomUUID(),
+      baseRevision: 0,
+      action: 'play' as const,
+    };
+
+    hostSocket.send(JSON.stringify(clientMessage('playback.command', forbiddenCommand)));
+
+    expect((await hostError)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'ROLE_FORBIDDEN', message: 'Role forbidden' },
+    });
+    expect(viewerObserved).not.toHaveBeenCalled();
+
+    const hostObserved = vi.fn();
+    hostSocket.on('message', hostObserved);
+    const viewerError = nextServerMessages(viewerSocket);
+    viewerSocket.send(
+      JSON.stringify(
+        clientMessage('playback.state', {
+          revision: 1,
+          status: 'playing',
+          sourceKind: null,
+          positionMs: 0,
+          durationMs: null,
+          updatedAt: TEST_NOW.toISOString(),
+        }),
+      ),
+    );
+    expect((await viewerError)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'ROLE_FORBIDDEN', message: 'Role forbidden' },
+    });
+    expect(hostObserved).not.toHaveBeenCalled();
+    expect(await store.get(room.roomId)).toMatchObject({
+      latestPlayback: { revision: 0 },
+      seenCommandIds: new Set(),
+    });
+  });
+
+  it('rejects duplicate and stale viewer commands with authoritative state and no host relay', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const command = { commandId: randomUUID(), baseRevision: 0, action: 'play' as const };
+    const accepted = nextServerMessages(hostSocket);
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+    await accepted;
+
+    const duplicateError = nextServerMessages(viewerSocket);
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+    expect((await duplicateError)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'DUPLICATE', currentState: { revision: 0 } },
+    });
+
+    const hostObserved = vi.fn();
+    hostSocket.on('message', hostObserved);
+    const staleError = nextServerMessages(viewerSocket);
+    viewerSocket.send(
+      JSON.stringify(
+        clientMessage('playback.command', {
+          commandId: randomUUID(),
+          baseRevision: 9,
+          action: 'pause',
+        }),
+      ),
+    );
+    expect((await staleError)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'STALE_REVISION', currentState: { revision: 0 } },
+    });
+    expect(hostObserved).not.toHaveBeenCalled();
+  });
+
+  it('rejects same and skipped host revisions with current authoritative state and no broadcast', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const state = {
+      revision: 1,
+      status: 'playing' as const,
+      sourceKind: null,
+      positionMs: 0,
+      durationMs: null,
+      updatedAt: TEST_NOW.toISOString(),
+    };
+    const hostState = nextServerMessages(hostSocket);
+    const viewerState = nextServerMessages(viewerSocket);
+    hostSocket.send(JSON.stringify(clientMessage('playback.state', state)));
+    await Promise.all([hostState, viewerState]);
+
+    for (const revision of [1, 3]) {
+      const viewerObserved = vi.fn();
+      viewerSocket.on('message', viewerObserved);
+      const response = nextServerMessages(hostSocket);
+      hostSocket.send(
+        JSON.stringify(clientMessage('playback.state', { ...state, revision })),
+      );
+      expect((await response)[0]).toMatchObject({
+        type: 'error.protocol',
+        payload: { code: 'INVALID_REVISION', currentState: state },
+      });
+      expect(viewerObserved).not.toHaveBeenCalled();
+      viewerSocket.off('message', viewerObserved);
+    }
+  });
+
+  it('does not consume a command while host is unavailable and allows the same ID after reconnect', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const viewerSocket = await connect(app, room.roomId);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    const command = { commandId: randomUUID(), baseRevision: 0, action: 'play' as const };
+    const unavailable = nextServerMessages(viewerSocket);
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+    expect((await unavailable)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'HOST_UNAVAILABLE', currentState: { revision: 0 } },
+    });
+
+    const hostSocket = await connect(app, room.roomId);
+    const viewerPresence = nextServerMessages(viewerSocket);
+    await authenticate(hostSocket, room.hostToken);
+    await viewerPresence;
+    const retry = nextServerMessages(hostSocket);
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+    expect((await retry)[0]).toMatchObject({
+      type: 'playback.command',
+      payload: { from: 'viewer', command },
+    });
+  });
+
+  it('reports HOST_UNAVAILABLE when command relay fails after atomic acceptance', async () => {
+    const app = await appForTest({ registry: new FailingPlaybackCommandRegistry() });
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const command = { commandId: randomUUID(), baseRevision: 0, action: 'play' as const };
+    const unavailable = nextServerMessages(viewerSocket);
+
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+
+    expect((await unavailable)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'HOST_UNAVAILABLE' },
+    });
+    const duplicate = nextServerMessages(viewerSocket);
+    viewerSocket.send(JSON.stringify(clientMessage('playback.command', command)));
+    expect((await duplicate)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'DUPLICATE', currentState: { revision: 0 } },
+    });
   });
 
   it('rejects repeated authentication without changing the established identity', async () => {

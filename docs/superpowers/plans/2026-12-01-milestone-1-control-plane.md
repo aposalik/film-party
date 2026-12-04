@@ -903,237 +903,104 @@ git commit -m "fix(backend): bound socket message queues"
 **Files:**
 - Modify: `apps/backend/src/realtime/room-socket.ts`
 - Modify: `apps/backend/src/rooms/room-types.ts`
+- Modify: `apps/backend/src/rooms/room-store.ts`
+- Modify: `apps/backend/src/rooms/in-memory-room-store.ts`
 - Modify: `apps/backend/src/rooms/room-service.ts`
-- Test: `apps/backend/test/control-plane.e2e.test.ts`
+- Modify: `apps/backend/test/room-service.test.ts`
+- Modify: `apps/backend/test/room-socket.test.ts`
+- Create: `apps/backend/test/control-plane.e2e.test.ts`
 
-- [ ] **Step 1: Write a failing two-client integration test**
+- [x] **Step 1: Write and observe the failing two-client E2E test**
 
-Create the complete two-client test with an in-file queue helper:
+Create/join a room, authenticate host and viewer, and cover this complete exchange:
 
-```ts
-// apps/backend/test/control-plane.e2e.test.ts
-import { randomUUID } from 'node:crypto';
-import WebSocket from 'ws';
-import { expect, it } from 'vitest';
-import { ServerMessageSchema, type ServerMessage } from '@watch-together/protocol';
-import { buildTestApp } from './helpers/test-app.js';
+1. Viewer offer reaches only the host; host answer reaches only the viewer.
+2. ICE relays in both directions with the sender role added by the server.
+3. Host and viewer chat messages reach both participants, including the sender.
+4. A viewer playback command reaches only the host.
+5. A valid host revision-1 state reaches both participants.
 
-class TestClient {
-  private readonly queue: ServerMessage[] = [];
-  private notify: (() => void) | null = null;
+The in-file message queue must key buffered messages and waiters by server message type, parse every inbound frame with `ServerMessageSchema`, use explicit timeout cleanup, and remove listeners during disposal. Build every outbound frame with `ClientMessageSchema`; close sockets and the Fastify app in `finally`.
 
-  constructor(readonly socket: WebSocket) {
-    socket.on('message', data => {
-      this.queue.push(ServerMessageSchema.parse(JSON.parse(data.toString())));
-      this.notify?.();
-      this.notify = null;
-    });
-  }
-
-  send(type: string, payload: unknown) {
-    this.socket.send(JSON.stringify({
-      protocolVersion: 1,
-      eventId: randomUUID(),
-      sentAt: new Date().toISOString(),
-      type,
-      payload,
-    }));
-  }
-
-  async next(type: ServerMessage['type']): Promise<ServerMessage> {
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline) {
-      const index = this.queue.findIndex(message => message.type === type);
-      if (index >= 0) return this.queue.splice(index, 1)[0]!;
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timeout waiting for ${type}`)), 2_000);
-        this.notify = () => { clearTimeout(timer); resolve(); };
-      });
-    }
-    throw new Error(`timeout waiting for ${type}`);
-  }
-
-  close() { this.socket.close(); }
-}
-
-const connect = async (url: string) => {
-  const socket = new WebSocket(url);
-  await new Promise<void>((resolve, reject) => {
-    socket.once('open', resolve);
-    socket.once('error', reject);
-  });
-  return new TestClient(socket);
-};
-
-it('relays signaling, chat, commands, and authoritative state', async () => {
-  const app = await buildTestApp();
-  await app.listen({ port: 0, host: '127.0.0.1' });
-  const address = app.server.address();
-  if (!address || typeof address === 'string') throw new Error('missing test address');
-
-  const created = (await app.inject({ method: 'POST', url: '/v1/rooms' })).json();
-  const inviteToken = created.inviteUrl.split('#token=')[1];
-  const joined = (await app.inject({
-    method: 'POST', url: '/v1/rooms/join',
-    payload: { roomId: created.roomId, inviteToken },
-  })).json();
-  const url = `ws://127.0.0.1:${address.port}/v1/rooms/${created.roomId}/socket`;
-  const host = await connect(url);
-  const viewer = await connect(url);
-
-  host.send('session.authenticate', { token: created.hostToken });
-  viewer.send('session.authenticate', { token: joined.viewerToken });
-  await host.next('session.authenticated');
-  await viewer.next('session.authenticated');
-
-  viewer.send('signal.offer', { sdp: 'viewer-offer' });
-  expect(await host.next('signal.offer')).toMatchObject({ payload: { from: 'viewer', sdp: 'viewer-offer' } });
-
-  host.send('chat.send', { text: 'hello' });
-  expect(await viewer.next('chat.message')).toMatchObject({ payload: { from: 'host', text: 'hello' } });
-
-  viewer.send('playback.command', {
-    commandId: randomUUID(), baseRevision: 0, action: 'pause',
-  });
-  expect(await host.next('playback.command')).toMatchObject({ payload: { from: 'viewer', command: { action: 'pause' } } });
-
-  host.send('playback.state', {
-    revision: 1, status: 'paused', sourceKind: 'chrome-tab', positionMs: 0,
-    durationMs: 120_000, updatedAt: new Date().toISOString(),
-  });
-  expect(await viewer.next('playback.state')).toMatchObject({ payload: { revision: 1, status: 'paused' } });
-
-  host.close();
-  viewer.close();
-  await app.close();
-});
-```
-
-- [ ] **Step 2: Run and confirm the relay test fails**
-
-Run: `npm test -w @watch-together/backend -- control-plane.e2e.test.ts`
-
-Expected: authentication succeeds but no relayed message arrives.
-
-- [ ] **Step 3: Add authenticated routing to `room-socket.ts`**
-
-Replace the temporary `MESSAGE_NOT_ENABLED` branch from Task 5 with these routing branches:
-
-```ts
-if (message.type === 'signal.offer' || message.type === 'signal.answer' || message.type === 'signal.ice') {
-  const peer = registry.get(roomId, role === 'host' ? 'viewer' : 'host');
-  if (!peer) return;
-  switch (message.type) {
-    case 'signal.offer':
-      registry.send(peer, serverEvent('signal.offer', { from: role, sdp: message.payload.sdp }));
-      break;
-    case 'signal.answer':
-      registry.send(peer, serverEvent('signal.answer', { from: role, sdp: message.payload.sdp }));
-      break;
-    case 'signal.ice':
-      registry.send(peer, serverEvent('signal.ice', { from: role, ...message.payload }));
-      break;
-  }
-  return;
-}
-
-if (message.type === 'chat.send') {
-  const chat = await rooms.appendChat(roomId, role, message.payload.text);
-  registry.broadcast(roomId, serverEvent('chat.message', chat));
-  return;
-}
-
-if (message.type === 'playback.command') {
-  if (role !== 'viewer') {
-    registry.send(socket, serverEvent('error.protocol', { code: 'ROLE_FORBIDDEN', message: 'Host applies local controls directly' }));
-    return;
-  }
-  const result = await rooms.acceptViewerCommand(roomId, message.payload);
-  if (!result.accepted) {
-    registry.send(socket, serverEvent('error.protocol', {
-      code: result.reason, message: 'Command rejected', currentState: result.state,
-    }));
-    return;
-  }
-  const host = registry.get(roomId, 'host');
-  if (host) registry.send(host, serverEvent('playback.command', { from: role, command: message.payload }));
-  return;
-}
-
-if (message.type === 'playback.state') {
-  if (role !== 'host') {
-    registry.send(socket, serverEvent('error.protocol', { code: 'ROLE_FORBIDDEN', message: 'Only host publishes state' }));
-    return;
-  }
-  try {
-    const state = await rooms.applyHostState(roomId, message.payload);
-    registry.broadcast(roomId, serverEvent('playback.state', state));
-  } catch {
-    registry.send(socket, serverEvent('error.protocol', { code: 'INVALID_REVISION', message: 'State revision must increase by one' }));
-  }
-}
-```
-
-The explicit `switch` preserves the discriminated-union payload types; do not replace it with `any` or a type assertion.
-
-- [ ] **Step 4: Add chat replay limit**
-
-Add the bounded chat record and initialize `chat: []` in `createRoom()`:
-
-```ts
-// additions to apps/backend/src/rooms/room-types.ts
-import type { ActorRole, PlaybackState } from '@watch-together/protocol';
-
-export interface ChatRecord {
-  messageId: string;
-  from: ActorRole;
-  text: string;
-  createdAt: string;
-}
-
-// addition inside RoomRecord
-chat: ChatRecord[];
-```
-
-Add the complete chat method to `RoomService`:
-
-```ts
-async appendChat(roomId: string, from: ActorRole, text: string) {
-  const room = await this.requireRoom(roomId);
-  const message = {
-    messageId: randomUUID(),
-    from,
-    text,
-    createdAt: this.now().toISOString(),
-  };
-  room.chat.push(message);
-  room.chat = room.chat.slice(-100);
-  await this.store.save(room);
-  return message;
-}
-```
-
-Add focused assertions:
-
-```ts
-for (let index = 0; index < 101; index += 1) {
-  await service.appendChat(created.roomId, 'host', `message-${index}`);
-}
-const room = await service.requireRoom(created.roomId);
-expect(room.chat).toHaveLength(100);
-expect(room.chat[0]?.text).toBe('message-1');
-```
-
-- [ ] **Step 5: Run the complete backend suite and commit**
+Run:
 
 ```bash
-npm test -w @watch-together/backend
-npm run typecheck -w @watch-together/backend
-git add apps/backend/src apps/backend/test
-git commit -m "feat(backend): relay signaling chat and playback"
+npm test -w @watch-together/backend -- control-plane.e2e.test.ts
 ```
 
-Expected: HTTP, room-domain, socket-authentication, and two-client E2E tests all PASS.
+Expected red result before routing: authentication succeeds, the viewer receives Task 5's `MESSAGE_NOT_ENABLED`, and the host-side wait times out awaiting `signal.offer`.
+
+- [x] **Step 2: Add atomic, bounded chat storage**
+
+`RoomRecord` owns `chat: ChatRecord[]`, where each record contains a UUID `messageId`, `ActorRole` sender, protocol-validated text, and ISO server timestamp. Initialize it to `[]` in `createRoom()`.
+
+Keep append and newest-100 retention in a store primitive rather than a service read/modify/save:
+
+```ts
+export interface AppendChatInput extends ChatRecord {
+  roomId: string;
+}
+
+export type AppendChatResult =
+  | { status: 'appended'; message: ChatRecord }
+  | { status: 'not-found' };
+
+interface RoomStore {
+  appendChat(input: AppendChatInput): Promise<AppendChatResult>;
+}
+```
+
+The in-memory implementation performs lookup, ended-room rejection, clone, append, retention, and persistence synchronously before its promise resolves. This operation is intentionally compatible with future Redis transaction/Lua/CAS semantics. `cloneRecord()` deep-clones the chat array and every record for `get`, `save`, and atomic results so storage cannot be mutated by reference.
+
+`RoomService.appendChat(roomId, from, text)` creates the UUID and timestamp, delegates to `RoomStore.appendChat`, and maps missing or ended rooms to `ROOM_NOT_FOUND`. Tests cover 101-to-100 retention, exact already-trimmed text, concurrent host/viewer appends without loss, and clone isolation.
+
+- [x] **Step 3: Route signaling and chat safely**
+
+Use an exhaustive discriminated switch over authenticated `ClientMessage` variants. Never use `any` or a broad union cast.
+
+- Relay `signal.offer`, `signal.answer`, and `signal.ice` only to the opposite role with server-added `from`; never echo or broadcast.
+- If the peer is absent, not `OPEN`, or `ConnectionRegistry.send()` fails, return generic `PEER_UNAVAILABLE` without SDP/candidate data.
+- For `chat.send`, atomically append first, then broadcast the schema-validated `chat.message` to both connected roles, including the sender acknowledgement.
+- Map room disappearance to a generic `ROOM_NOT_FOUND` protocol error and keep the authenticated socket open for a client-directed reconnect; unexpected exceptions remain on the existing generic `SocketHandlerError`/1011 path.
+- Keep `presence.ready` disabled with `MESSAGE_NOT_ENABLED`; repeated authentication remains `INVALID_MESSAGE`.
+
+All outbound messages continue through `serverEvent()`, so `ServerMessageSchema` validates every relay and error. Existing inbound queue count/byte limits, authentication timeout, terminal disposal, identity-safe release, `maxPayload`, and outbound backpressure remain unchanged.
+
+- [x] **Step 4: Enforce viewer-command and host-state authority**
+
+For `playback.command`:
+
+1. Reject host senders with `ROLE_FORBIDDEN` before storage or relay.
+2. Require an `OPEN` host before atomic command acceptance. If absent, return `HOST_UNAVAILABLE` with authoritative state when available and leave the command ID unconsumed.
+3. Return `DUPLICATE` or `STALE_REVISION` with the atomic result's `currentState`; do not relay rejected commands.
+4. Relay accepted commands only to the host with `from: 'viewer'`.
+5. Recheck host availability and send success after the await. If relay fails, return `HOST_UNAVAILABLE`. The accepted command ID remains consumed, so the viewer must issue a new command after reconnect rather than retrying that ID.
+
+For `playback.state`:
+
+1. Reject viewer senders with `ROLE_FORBIDDEN` before mutation or broadcast.
+2. Atomically accept only the exact next revision.
+3. Broadcast accepted authoritative state to both roles.
+4. Extend the atomic invalid-revision result to include the current state, then return `INVALID_REVISION` with `currentState` without a racy second read or broadcast.
+
+Tests cover forbidden roles and unchanged domain state, duplicate/stale command rejection without host relay, same/skipped host revisions without broadcast, pre-acceptance host absence and same-ID retry after reconnect, and post-acceptance relay failure with consumed-ID behavior.
+
+- [x] **Step 5: Verify Task 6 without starting Task 7**
+
+```bash
+npm test -w @watch-together/backend -- control-plane.e2e.test.ts
+npm test -w @watch-together/backend
+npm run typecheck -w @watch-together/backend
+npm run build -w @watch-together/backend
+npm test -w @watch-together/protocol
+git diff --check
+```
+
+Inspect the diff for absence of room DELETE routes, health endpoints, sweep intervals, retention schedulers, deployment code, and client implementation. Commit only Task 6 as:
+
+```bash
+git commit -m "feat(backend): relay signaling chat and playback"
+```
 
 ## Task 7: Add lifecycle cleanup, health endpoint, and operator documentation
 

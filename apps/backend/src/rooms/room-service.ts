@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import type { PlaybackCommand, PlaybackState } from '@watch-together/protocol';
+import type { ActorRole, PlaybackCommand, PlaybackState } from '@watch-together/protocol';
 import { TokenService } from '../security/token-service.js';
 import { RoomDomainError, type RoomDomainErrorCode } from './room-errors.js';
 import type { ConsumeInviteResult, RoomStore } from './room-store.js';
 import type {
   AuthenticatedActor,
+  ChatRecord,
   CreatedRoom,
+  HostStateResult,
   JoinedRoom,
   RoomRecord,
   ViewerCommandResult,
@@ -60,6 +62,7 @@ export class RoomService {
         updatedAt: createdAt.toISOString(),
       },
       seenCommandIds: new Set(),
+      chat: [],
       createdAtMs: createdAt.getTime(),
       endedAtMs: null,
     };
@@ -122,13 +125,25 @@ export class RoomService {
     return { accepted: true };
   }
 
-  async applyHostState(roomId: string, state: PlaybackState): Promise<PlaybackState> {
+  async appendChat(roomId: string, from: ActorRole, text: string): Promise<ChatRecord> {
+    const result = await this.store.appendChat({
+      roomId,
+      messageId: randomUUID(),
+      from,
+      text,
+      createdAt: this.now().toISOString(),
+    });
+    if (result.status === 'not-found') throw new RoomDomainError('ROOM_NOT_FOUND');
+    return result.message;
+  }
+
+  async applyHostState(roomId: string, state: PlaybackState): Promise<HostStateResult> {
     const result = await this.store.applyHostState(roomId, state);
     if (result.status === 'not-found') throw new RoomDomainError('ROOM_NOT_FOUND');
     if (result.status === 'invalid-revision') {
-      throw new RoomDomainError('INVALID_REVISION');
+      return { applied: false, reason: 'INVALID_REVISION', state: result.state };
     }
-    return result.state;
+    return { applied: true, state: result.state };
   }
 
   async requireRoom(roomId: string): Promise<RoomRecord> {
