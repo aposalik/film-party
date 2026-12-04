@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en" data-role="host">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Two-tab control-plane test client for Watch Together." />
+    <title>Watch Together · Signal Lab</title>
+    <link rel="stylesheet" href="/test-client/styles.css" />
+    <script type="module" src="/test-client/app.js"></script>
+  </head>
+  <body>
+    <div class="ambient-grid" aria-hidden="true"></div>
+    <div class="scanline" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <a class="brand" href="/test-client" aria-label="Reset test client">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>
+          <strong>SYNC / LAB</strong>
+          <small>WATCH TOGETHER · CONTROL PLANE</small>
+        </span>
+      </a>
+      <div class="telemetry-strip" aria-label="Connection status">
+        <div class="telemetry-item">
+          <span class="telemetry-label">SERVER</span>
+          <span class="status-dot" id="server-dot"></span>
+          <strong id="server-status">CHECKING</strong>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">SOCKET</span>
+          <span class="status-dot" id="socket-dot"></span>
+          <strong id="socket-status">OFFLINE</strong>
+        </div>
+        <div class="role-chip" id="role-chip">HOST / CONTROL</div>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="session-hero" aria-labelledby="session-heading">
+        <div class="hero-copy">
+          <p class="eyebrow"><span>01</span> TWO-TAB TEST HARNESS</p>
+          <h1 id="session-heading">Control the room.<br /><em>Observe the wire.</em></h1>
+          <p class="hero-note">
+            A no-media diagnostic client for exercising room lifecycle, signaling relay,
+            chat, and host-authoritative playback across two browser tabs.
+          </p>
+        </div>
+
+        <div class="session-console">
+          <div class="session-console-head">
+            <span>SESSION BOOT</span>
+            <span class="mono" id="clock">--:--:--</span>
+          </div>
+
+          <div id="host-boot" class="boot-panel">
+            <p>Create an isolated room, then launch the viewer in a second tab.</p>
+            <button class="action action-primary action-large" id="create-room" type="button">
+              <span>CREATE TEST ROOM</span><kbd>↵</kbd>
+            </button>
+          </div>
+
+          <div id="viewer-boot" class="boot-panel" hidden>
+            <p id="viewer-boot-copy">Reading the invite credential from the URL fragment…</p>
+            <div class="loader-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          </div>
+
+          <div id="room-controls" class="room-controls" hidden>
+            <div class="room-identity">
+              <span>ROOM ID</span>
+              <button id="room-id" class="mono copy-value" type="button" title="Copy room ID">—</button>
+            </div>
+            <div class="control-row host-only">
+              <button class="action action-primary" id="open-viewer" type="button">OPEN VIEWER TAB ↗</button>
+              <button class="action" id="copy-viewer-link" type="button">COPY INVITE</button>
+            </div>
+            <div class="control-row">
+              <button class="action" id="reconnect" type="button">RECONNECT</button>
+              <button class="action action-danger host-only" id="end-room" type="button">END ROOM</button>
+            </div>
+            <p class="credential-note host-only">Invite credentials live in the URL fragment and memory only.</p>
+          </div>
+
+          <p class="announce" id="announce" role="status" aria-live="polite">Ready to initialize.</p>
+        </div>
+      </section>
+
+      <section class="lab-grid" aria-label="Control plane instruments">
+        <article class="instrument presence-instrument">
+          <header class="instrument-head">
+            <div><span class="index">A</span><h2>Presence circuit</h2></div>
+            <span class="instrument-state" id="presence-label">NO ROOM</span>
+          </header>
+          <div class="presence-map">
+            <div class="peer-node" id="host-node">
+              <span class="peer-icon">H</span>
+              <strong>HOST</strong>
+              <small id="host-presence">DISCONNECTED</small>
+            </div>
+            <div class="signal-rail" aria-hidden="true">
+              <i></i><i></i><i></i><span>WS</span>
+            </div>
+            <div class="peer-node" id="viewer-node">
+              <span class="peer-icon">V</span>
+              <strong>VIEWER</strong>
+              <small id="viewer-presence">DISCONNECTED</small>
+            </div>
+          </div>
+          <dl class="micro-stats">
+            <div><dt>Protocol</dt><dd>v1</dd></div>
+            <div><dt>Role slots</dt><dd>1 + 1</dd></div>
+            <div><dt>Media</dt><dd>disabled</dd></div>
+          </dl>
+        </article>
+
+        <article class="instrument signal-instrument">
+          <header class="instrument-head">
+            <div><span class="index">B</span><h2>Signal probes</h2></div>
+            <span class="instrument-state" id="signal-count">0 RX</span>
+          </header>
+          <p class="instrument-copy">Send schema-valid SDP and ICE probes. These are control messages—not media.</p>
+          <div class="probe-actions">
+            <button class="probe-button" data-signal="offer" type="button"><b>01</b><span>SDP OFFER</span></button>
+            <button class="probe-button" data-signal="answer" type="button"><b>02</b><span>SDP ANSWER</span></button>
+            <button class="probe-button" data-signal="ice" type="button"><b>03</b><span>ICE CANDIDATE</span></button>
+          </div>
+          <div class="last-packet">
+            <span>LAST PACKET</span>
+            <code id="last-signal">waiting for peer…</code>
+          </div>
+        </article>
+
+        <article class="instrument playback-instrument">
+          <header class="instrument-head">
+            <div><span class="index">C</span><h2>Playback authority</h2></div>
+            <span class="instrument-state" id="playback-revision">REV 0</span>
+          </header>
+
+          <div class="playback-readout">
+            <div class="playback-glyph" id="playback-glyph">■</div>
+            <div>
+              <span>AUTHORITATIVE STATE</span>
+              <strong id="playback-status">IDLE</strong>
+              <small id="playback-source">NO SOURCE</small>
+            </div>
+            <div class="time-readout">
+              <strong id="position-readout">00:00</strong>
+              <small id="duration-readout">/ --:--</small>
+            </div>
+          </div>
+
+          <div class="viewer-only command-deck">
+            <p>Viewer commands carry the latest known base revision.</p>
+            <div class="transport-row">
+              <button class="transport" data-command="play" type="button" aria-label="Send play command">▶</button>
+              <button class="transport" data-command="pause" type="button" aria-label="Send pause command">Ⅱ</button>
+              <label class="seek-control">
+                <span>SEEK MS</span>
+                <input id="seek-target" type="number" min="0" step="1000" value="30000" />
+              </label>
+              <button class="action" data-command="seek" type="button">SEND SEEK</button>
+            </div>
+          </div>
+
+          <form class="host-only state-publisher" id="state-form">
+            <label><span>STATUS</span><select id="state-status"><option>idle</option><option>playing</option><option>paused</option><option>seeking</option><option>ended</option></select></label>
+            <label><span>SOURCE</span><select id="state-source"><option value="">none</option><option value="chrome-tab">chrome-tab</option><option value="local-file">local-file</option></select></label>
+            <label><span>POSITION MS</span><input id="state-position" type="number" min="0" step="1000" value="0" /></label>
+            <label><span>DURATION MS</span><input id="state-duration" type="number" min="1" step="1000" value="7200000" /></label>
+            <label class="toggle-label"><input id="auto-apply" type="checkbox" checked /><span>AUTO-APPLY VIEWER COMMANDS</span></label>
+            <button class="action action-primary" type="submit">PUBLISH NEXT REVISION</button>
+          </form>
+        </article>
+
+        <article class="instrument chat-instrument">
+          <header class="instrument-head">
+            <div><span class="index">D</span><h2>Room chat</h2></div>
+            <span class="instrument-state" id="chat-count">0 MSG</span>
+          </header>
+          <ol class="chat-stream" id="chat-stream" aria-live="polite">
+            <li class="chat-empty">Messages from both roles appear here.</li>
+          </ol>
+          <form class="chat-form" id="chat-form">
+            <label class="sr-only" for="chat-input">Chat message</label>
+            <input id="chat-input" type="text" maxlength="1000" autocomplete="off" placeholder="TRANSMIT A MESSAGE…" />
+            <button class="action action-primary" type="submit">SEND</button>
+          </form>
+        </article>
+
+        <article class="instrument event-instrument">
+          <header class="instrument-head console-head">
+            <div><span class="index">E</span><h2>Wire event console</h2></div>
+            <div class="console-tools">
+              <select id="event-filter" aria-label="Filter event direction">
+                <option value="all">ALL TRAFFIC</option>
+                <option value="in">INBOUND</option>
+                <option value="out">OUTBOUND</option>
+                <option value="system">SYSTEM</option>
+              </select>
+              <button class="text-button" id="copy-trace" type="button">COPY TRACE</button>
+              <button class="text-button" id="clear-events" type="button">CLEAR</button>
+            </div>
+          </header>
+          <div class="event-console" id="event-console">
+            <p class="console-empty">Wire events will stream here after session initialization.</p>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>CONTROL PLANE TEST CLIENT / NO MEDIA TRANSPORT</span>
+      <span class="mono">BUILD <b>01</b> · PROTOCOL <b>V1</b></span>
+    </footer>
+  </body>
+</html>

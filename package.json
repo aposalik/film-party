@@ -5,10 +5,10 @@
   "workspaces": ["apps/*", "packages/*"],
   "engines": { "node": ">=22.12.0" },
   "scripts": {
-    "build": "npm run build -w @watch-together/protocol && npm run build -w @watch-together/backend",
-    "typecheck": "npm run typecheck -w @watch-together/protocol && npm run build -w @watch-together/protocol && npm run typecheck -w @watch-together/backend",
-    "test": "npm run build -w @watch-together/protocol && npm run test -w @watch-together/protocol && npm run test -w @watch-together/backend",
-    "dev:backend": "npm run build -w @watch-together/protocol && npm run dev -w @watch-together/backend"
+    "build": "npm run build -w @watch-together/protocol && npm run build -w @watch-together/test-client && npm run build -w @watch-together/backend",
+    "typecheck": "npm run typecheck -w @watch-together/protocol && npm run build -w @watch-together/protocol && npm run typecheck -w @watch-together/test-client && npm run typecheck -w @watch-together/backend",
+    "test": "npm run build -w @watch-together/protocol && npm run build -w @watch-together/test-client && npm run test -w @watch-together/protocol && npm run test -w @watch-together/test-client && npm run test -w @watch-together/backend",
+    "dev:backend": "npm run build -w @watch-together/protocol && npm run build -w @watch-together/test-client && npm run dev -w @watch-together/backend"
   },
   "devDependencies": {
     "@types/node": "22.20.7",

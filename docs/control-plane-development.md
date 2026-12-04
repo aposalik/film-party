@@ -22,6 +22,8 @@ npm run dev:backend
 
 `server.ts`, varsa repository kökündeki `.env` dosyasını Node 22'nin yerleşik yükleyicisiyle okur. Mevcut process environment değerleri geçerliliğini korur.
 
+Backend çalışırken `/` yolu `/test-client` adresine yönlendirir. Bu iki sekmeli geliştirici arayüzü host/viewer kontrol akışlarını medya olmadan görsel test eder. Kullanım ve güvenlik ayrıntıları için [`browser-test-client.md`](./browser-test-client.md) belgesine bakın.
+
 ### Yapılandırma
 
 - `HOST`: Dinlenecek arayüz. Yerel geliştirme varsayılanı `127.0.0.1`.
@@ -97,8 +99,9 @@ npm run typecheck
 npm run build
 npm test -w @watch-together/backend
 npm test -w @watch-together/protocol
+npm test -w @watch-together/test-client
 git diff --check
 git status --short --branch
 ```
 
-Güncel teslim yalnızca backend control plane'dir; macOS/Android istemcisi veya medya capture/transport implementasyonu içermez.
+Güncel teslim backend control plane ve geliştirici browser test harness'ini içerir; ürün seviyesi macOS/Android istemcisi veya medya capture/transport implementasyonu içermez.

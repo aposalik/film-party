@@ -4,12 +4,12 @@ import type { HttpGuard } from '../../src/http/http-guard.js';
 import type { ConnectionRegistry } from '../../src/realtime/connection-registry.js';
 import type { RealtimeGuard } from '../../src/realtime/realtime-guard.js';
 import type { RoomStore } from '../../src/rooms/room-store.js';
-import { ConfigSchema, type AppConfig } from '../../src/config.js';
+import { ConfigSchema, type AppConfigInput } from '../../src/config.js';
 
 export const TEST_NOW = new Date('2026-12-04T08:00:00.000Z');
 
 interface TestAppOptions {
-  config?: Partial<AppConfig>;
+  config?: Partial<AppConfigInput>;
   registry?: ConnectionRegistry;
   realtimeGuard?: RealtimeGuard;
   httpGuard?: HttpGuard;
