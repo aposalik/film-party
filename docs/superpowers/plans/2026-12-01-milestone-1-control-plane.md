@@ -409,229 +409,125 @@ Expected: all protocol regression/boundary tests PASS; TypeScript exits `0`.
 
 **Files:**
 - Create: `apps/backend/src/security/token-service.ts`
+- Create: `apps/backend/src/rooms/room-errors.ts`
 - Create: `apps/backend/src/rooms/room-types.ts`
 - Create: `apps/backend/src/rooms/room-store.ts`
 - Create: `apps/backend/src/rooms/in-memory-room-store.ts`
 - Create: `apps/backend/src/rooms/room-service.ts`
 - Test: `apps/backend/test/room-service.test.ts`
 
-- [ ] **Step 1: Write failing room-service tests**
+- [x] **Step 1: Write failing security and room-service tests**
+
+Cover token entropy/hash/matching, including malformed expected hashes returning `false` rather than throwing. Assert creation, hash-only persistence, invite expiry and invalid/replay outcomes, authentication, command idempotency, strict host revisions, active-room requirements, and each sweep rule. Domain failures must be asserted through `RoomDomainError.code`, never by parsing generic error messages.
+
+The one-time invite test must include actual contention:
 
 ```ts
-// apps/backend/test/room-service.test.ts
-import { describe, expect, it } from 'vitest';
-import { InMemoryRoomStore } from '../src/rooms/in-memory-room-store.js';
-import { RoomService } from '../src/rooms/room-service.js';
-import { TokenService } from '../src/security/token-service.js';
-
-const now = new Date('2026-12-01T00:00:00.000Z');
-const build = () => new RoomService(new InMemoryRoomStore(), new TokenService(), () => now);
-
-describe('RoomService', () => {
-  it('creates a single-use invite that expires in ten minutes', async () => {
-    const service = build();
-    const created = await service.createRoom('https://watch.test');
-    expect(created.inviteUrl).toContain(`/join/${created.roomId}#token=`);
-    expect(created.inviteExpiresAt).toBe('2026-12-01T00:10:00.000Z');
-  });
-
-  it('consumes an invite exactly once', async () => {
-    const service = build();
-    const created = await service.createRoom('https://watch.test');
-    const joined = await service.joinRoom(created.roomId, created.viewerInviteToken);
-    expect(joined.viewerToken.length).toBeGreaterThanOrEqual(43);
-    await expect(service.joinRoom(created.roomId, created.viewerInviteToken)).rejects.toThrow('INVITE_CONSUMED');
-  });
-
-  it('authenticates host and viewer without storing plaintext tokens', async () => {
-    const service = build();
-    const created = await service.createRoom('https://watch.test');
-    const joined = await service.joinRoom(created.roomId, created.viewerInviteToken);
-    await expect(service.authenticate(created.roomId, created.hostToken)).resolves.toMatchObject({ role: 'host' });
-    await expect(service.authenticate(created.roomId, joined.viewerToken)).resolves.toMatchObject({ role: 'viewer' });
-  });
-});
+const results = await Promise.allSettled([
+  service.joinRoom(created.roomId, created.viewerInviteToken),
+  service.joinRoom(created.roomId, created.viewerInviteToken),
+]);
+expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
+  { reason: { code: 'INVITE_CONSUMED' } },
+]);
 ```
 
-- [ ] **Step 2: Run the test and verify failure**
+- [x] **Step 2: Run the focused test and verify the expected failure**
 
 Run: `npm test -w @watch-together/backend -- room-service.test.ts`
 
-Expected: FAIL because room-domain files do not exist.
+Expected: FAIL because the room-domain modules do not exist.
 
-- [ ] **Step 3: Implement token hashing and room records**
+- [x] **Step 3: Implement hardened token handling and typed domain errors**
 
 ```ts
 // apps/backend/src/security/token-service.ts
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-
 export class TokenService {
-  issue(): { plaintext: string; hash: string } {
-    const plaintext = randomBytes(32).toString('base64url');
-    return { plaintext, hash: this.hash(plaintext) };
-  }
-
-  hash(plaintext: string): string {
-    return createHash('sha256').update(plaintext, 'utf8').digest('hex');
-  }
-
-  matches(plaintext: string, expectedHash: string): boolean {
-    const actual = Buffer.from(this.hash(plaintext), 'hex');
-    const expected = Buffer.from(expectedHash, 'hex');
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
-  }
+  issue(): { plaintext: string; hash: string }; // 32 random bytes, base64url
+  hash(plaintext: string): string;              // SHA-256 hex
+  matches(plaintext: string, expectedHash: string): boolean;
+  // Validate expectedHash as exactly 64 hex chars before fixed-length
+  // timingSafeEqual; malformed input returns false.
 }
 ```
 
 ```ts
-// apps/backend/src/rooms/room-types.ts
-import type { PlaybackState } from '@watch-together/protocol';
+// apps/backend/src/rooms/room-errors.ts
+export type RoomDomainErrorCode =
+  | 'ROOM_NOT_FOUND'
+  | 'INVITE_CONSUMED'
+  | 'INVITE_EXPIRED'
+  | 'INVALID_INVITE'
+  | 'UNAUTHORIZED'
+  | 'INVALID_REVISION';
 
-export interface RoomRecord {
-  id: string;
-  hostActorId: string;
-  viewerActorId: string | null;
-  hostTokenHash: string;
-  viewerTokenHash: string | null;
-  inviteTokenHash: string | null;
-  inviteExpiresAtMs: number;
-  reconnectExpiresAtMs: number | null;
-  latestPlayback: PlaybackState;
-  seenCommandIds: Set<string>;
-  createdAtMs: number;
-  endedAtMs: number | null;
+export class RoomDomainError extends Error {
+  readonly code: RoomDomainErrorCode;
+  // Messages are fixed, bounded, and contain no credentials or internals.
 }
 ```
+
+`RoomRecord` stores `hostTokenHash`, nullable `viewerTokenHash`, and nullable `inviteTokenHash` only. It must never store plaintext host, viewer, or invite credentials. The record also owns actor IDs, invite/reconnect expiry timestamps, authoritative `latestPlayback`, `seenCommandIds`, creation time, and nullable end time.
+
+- [x] **Step 4: Add an atomic invite-consumption store port**
 
 ```ts
 // apps/backend/src/rooms/room-store.ts
-import type { RoomRecord } from './room-types.js';
+export interface ConsumeInviteInput {
+  roomId: string;
+  candidateInviteHash: string;
+  nowMs: number;
+  viewerActorId: string;
+  viewerTokenHash: string;
+}
+
+export type ConsumeInviteResult =
+  | { status: 'consumed'; record: RoomRecord }
+  | { status: 'not-found' }
+  | { status: 'already-consumed' }
+  | { status: 'expired' }
+  | { status: 'invalid' };
+
 export interface RoomStore {
   get(roomId: string): Promise<RoomRecord | undefined>;
   save(room: RoomRecord): Promise<void>;
-  delete(roomId: string): Promise<void>;
+  delete(roomId: string): Promise<boolean>;
+  consumeInvite(input: ConsumeInviteInput): Promise<ConsumeInviteResult>;
   sweep(nowMs: number): Promise<number>;
 }
 ```
 
-- [ ] **Step 4: Implement memory store and service rules**
+`RoomService.joinRoom` must generate the viewer identity and hashed credential, then call `consumeInvite` once. It must not implement join as get/check/save. A future Redis store can preserve the same contract with a transaction or Lua script.
 
-```ts
-// apps/backend/src/rooms/in-memory-room-store.ts
-import type { RoomStore } from './room-store.js';
-import type { RoomRecord } from './room-types.js';
+`InMemoryRoomStore.consumeInvite` performs lookup, ended-room handling, consumed/expired/invalid checks, and mutation synchronously before any `await` boundary. It compares validated fixed-length SHA-256 hashes with `timingSafeEqual`, stores no plaintext token, and guarantees exactly one winner under concurrent joins.
 
-export class InMemoryRoomStore implements RoomStore {
-  readonly rooms = new Map<string, RoomRecord>();
-  async get(id: string) { return this.rooms.get(id); }
-  async save(room: RoomRecord) { this.rooms.set(room.id, room); }
-  async delete(id: string) { this.rooms.delete(id); }
-  async sweep(nowMs: number) {
-    let removed = 0;
-    for (const [id, room] of this.rooms) {
-      const unusedInviteExpired = room.viewerActorId === null && room.inviteExpiresAtMs <= nowMs;
-      const inactiveRoomExpired = room.reconnectExpiresAtMs !== null && room.reconnectExpiresAtMs <= nowMs;
-      const endedRoomExpired = room.endedAtMs !== null && room.endedAtMs + 15 * 60_000 <= nowMs;
-      const expired = unusedInviteExpired || inactiveRoomExpired || endedRoomExpired;
-      if (expired) { this.rooms.delete(id); removed += 1; }
-    }
-    return removed;
-  }
-}
-```
+- [x] **Step 5: Implement room service and lifecycle rules**
 
-```ts
-// apps/backend/src/rooms/room-service.ts
-import { randomUUID } from 'node:crypto';
-import type { ActorRole, PlaybackCommand, PlaybackState } from '@watch-together/protocol';
-import type { RoomStore } from './room-store.js';
-import { TokenService } from '../security/token-service.js';
+- Create UUID room and host actor IDs, 256-bit host/invite credentials, a ten-minute invite, and revision-zero idle playback state.
+- Return the invite only in `${base}/join/${roomId}#token=${invite}` plus its ISO expiry; persist hashes only.
+- Map `ConsumeInviteResult` variants to stable typed domain error codes.
+- Authenticate to `{ actorId, role }`; missing/ended rooms use `ROOM_NOT_FOUND`, bad credentials use `UNAUTHORIZED`.
+- Keep duplicate/stale viewer commands as a returned discriminated union with `DUPLICATE` or `STALE_REVISION` and current state. Accepted commands remember their ID.
+- Accept host state only at exactly `current.revision + 1`; otherwise throw `RoomDomainError('INVALID_REVISION')`.
+- Sweep unused expired invites, reconnect-expired active rooms, and ended rooms after fifteen minutes while retaining unexpired active records.
 
-export class RoomService {
-  constructor(
-    private readonly store: RoomStore,
-    private readonly tokens: TokenService,
-    private readonly now: () => Date = () => new Date(),
-  ) {}
-
-  async createRoom(publicBaseUrl: string) {
-    const roomId = randomUUID();
-    const host = this.tokens.issue();
-    const invite = this.tokens.issue();
-    const nowMs = this.now().getTime();
-    await this.store.save({
-      id: roomId,
-      hostActorId: randomUUID(), viewerActorId: null,
-      hostTokenHash: host.hash, viewerTokenHash: null,
-      inviteTokenHash: invite.hash, inviteExpiresAtMs: nowMs + 10 * 60_000,
-      reconnectExpiresAtMs: null,
-      latestPlayback: { revision: 0, status: 'idle', sourceKind: null, positionMs: 0, durationMs: null, updatedAt: this.now().toISOString() },
-      seenCommandIds: new Set(), createdAtMs: nowMs, endedAtMs: null,
-    });
-    return {
-      roomId, hostToken: host.plaintext, viewerInviteToken: invite.plaintext,
-      inviteUrl: `${publicBaseUrl}/join/${roomId}#token=${invite.plaintext}`,
-      inviteExpiresAt: new Date(nowMs + 10 * 60_000).toISOString(),
-    };
-  }
-
-  async joinRoom(roomId: string, inviteToken: string) {
-    const room = await this.requireRoom(roomId);
-    if (room.inviteTokenHash === null) throw new Error('INVITE_CONSUMED');
-    if (room.inviteExpiresAtMs <= this.now().getTime()) throw new Error('INVITE_EXPIRED');
-    if (!this.tokens.matches(inviteToken, room.inviteTokenHash)) throw new Error('INVALID_INVITE');
-    const viewer = this.tokens.issue();
-    room.viewerActorId = randomUUID();
-    room.viewerTokenHash = viewer.hash;
-    room.inviteTokenHash = null;
-    await this.store.save(room);
-    return { roomId, viewerToken: viewer.plaintext, actorId: room.viewerActorId };
-  }
-
-  async authenticate(roomId: string, token: string): Promise<{ actorId: string; role: ActorRole }> {
-    const room = await this.requireRoom(roomId);
-    if (this.tokens.matches(token, room.hostTokenHash)) return { actorId: room.hostActorId, role: 'host' };
-    if (room.viewerTokenHash && room.viewerActorId && this.tokens.matches(token, room.viewerTokenHash)) {
-      return { actorId: room.viewerActorId, role: 'viewer' };
-    }
-    throw new Error('UNAUTHORIZED');
-  }
-
-  async acceptViewerCommand(roomId: string, command: PlaybackCommand) {
-    const room = await this.requireRoom(roomId);
-    if (room.seenCommandIds.has(command.commandId)) return { accepted: false as const, reason: 'DUPLICATE', state: room.latestPlayback };
-    if (command.baseRevision !== room.latestPlayback.revision) return { accepted: false as const, reason: 'STALE_REVISION', state: room.latestPlayback };
-    room.seenCommandIds.add(command.commandId);
-    await this.store.save(room);
-    return { accepted: true as const };
-  }
-
-  async applyHostState(roomId: string, state: PlaybackState) {
-    const room = await this.requireRoom(roomId);
-    if (state.revision !== room.latestPlayback.revision + 1) throw new Error('INVALID_REVISION');
-    room.latestPlayback = state;
-    await this.store.save(room);
-    return state;
-  }
-
-  async requireRoom(roomId: string) {
-    const room = await this.store.get(roomId);
-    if (!room || room.endedAtMs !== null) throw new Error('ROOM_NOT_FOUND');
-    return room;
-  }
-}
-```
-
-- [ ] **Step 5: Run tests and commit**
+- [x] **Step 6: Verify and commit**
 
 ```bash
 npm test -w @watch-together/backend -- room-service.test.ts
 npm run typecheck -w @watch-together/backend
-git add apps/backend/src apps/backend/test/room-service.test.ts
+npm run build -w @watch-together/backend
+npm run build -w @watch-together/protocol
+npm test -w @watch-together/protocol
+npm test -w @watch-together/backend
+git diff --check
+git diff --name-status f4cfb46..HEAD
+git add apps/backend/src apps/backend/test/room-service.test.ts docs/superpowers/plans/2026-12-01-milestone-1-control-plane.md
 git commit -m "feat(backend): add secure room lifecycle"
 ```
 
-Expected: room-service tests PASS and plaintext tokens are absent from `RoomRecord`.
+Expected: focused and regression tests pass, test-aware typecheck proves union narrowing, backend build succeeds without introducing a server entrypoint, concurrent invite consumption has one winner, and persisted room records contain no returned plaintext credentials.
 
 ## Task 4: Expose room lifecycle over HTTP
 
@@ -720,6 +616,7 @@ export async function buildApp(config: AppConfig) {
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
+import { RoomDomainError } from '../rooms/room-errors.js';
 import type { RoomService } from '../rooms/room-service.js';
 
 const JoinBody = z.object({ roomId: z.string().uuid(), inviteToken: z.string().min(32).max(256) });
@@ -734,9 +631,11 @@ export async function registerRoomRoutes(app: FastifyInstance, rooms: RoomServic
       return await rooms.joinRoom(roomId, inviteToken);
     } catch (error) {
       if (error instanceof z.ZodError) return reply.code(400).send({ code: 'INVALID_REQUEST' });
-      const code = error instanceof Error ? error.message : 'INVALID_REQUEST';
-      const status = code === 'INVITE_CONSUMED' ? 409 : code === 'INVITE_EXPIRED' ? 410 : 401;
-      return reply.code(status).send({ code });
+      if (error instanceof RoomDomainError) {
+        const status = error.code === 'INVITE_CONSUMED' ? 409 : error.code === 'INVITE_EXPIRED' ? 410 : 401;
+        return reply.code(status).send({ code: error.code });
+      }
+      throw error;
     }
   });
 }
