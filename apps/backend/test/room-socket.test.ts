@@ -14,6 +14,11 @@ import {
   ConnectionRegistry,
   MAX_OUTBOUND_BUFFER_BYTES,
 } from '../src/realtime/connection-registry.js';
+import {
+  MAX_PENDING_FRAME_BYTES,
+  MAX_PENDING_FRAME_COUNT,
+  rawDataByteLength,
+} from '../src/realtime/room-socket.js';
 import { InMemoryRoomStore } from '../src/rooms/in-memory-room-store.js';
 import { createTestApp, TEST_NOW } from './helpers/test-app.js';
 
@@ -128,6 +133,40 @@ class FailingAuthenticationStore extends InMemoryRoomStore {
   override async get(): Promise<never> {
     throw new Error('AUTH_DATABASE_SECRET');
   }
+}
+
+class BlockingAuthenticationStore extends InMemoryRoomStore {
+  getCalls = 0;
+
+  constructor(
+    private readonly gate: Promise<void>,
+    private readonly markStarted: () => void,
+  ) {
+    super();
+  }
+
+  override async get(roomId: string) {
+    this.getCalls += 1;
+    this.markStarted();
+    await this.gate;
+    return super.get(roomId);
+  }
+}
+
+function blockingAuthenticationStore() {
+  let releaseGate = () => {};
+  let markStarted = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  return {
+    store: new BlockingAuthenticationStore(gate, markStarted),
+    started,
+    releaseGate,
+  };
 }
 
 function logCapture() {
@@ -403,6 +442,89 @@ describe('room WebSocket sessions', () => {
     expect((await closed).code).toBe(1009);
   });
 
+  it('bounds pending frame count and cancels queued work after terminal overflow', async () => {
+    const blocked = blockingAuthenticationStore();
+    const registry = new ConnectionRegistry();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store: blocked.store,
+      registry,
+      now: () => TEST_NOW,
+      logger: false,
+      socketAuthTimeoutMs: 1_000,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    const frame = JSON.stringify(clientMessage('session.authenticate', { token: room.hostToken }));
+    const closed = nextClose(socket);
+
+    socket.send(frame);
+    await blocked.started;
+    for (let index = 0; index < MAX_PENDING_FRAME_COUNT; index += 1) socket.send(frame);
+
+    try {
+      expect(await closed).toEqual({ code: 1013, reason: 'Try again later' });
+    } finally {
+      blocked.releaseGate();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(blocked.store.getCalls).toBe(1);
+    expect(registry.roomCount).toBe(0);
+  });
+
+  it('bounds aggregate pending bytes below the per-frame WebSocket payload limit', async () => {
+    const blocked = blockingAuthenticationStore();
+    const registry = new ConnectionRegistry();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store: blocked.store,
+      registry,
+      now: () => TEST_NOW,
+      logger: false,
+      socketAuthTimeoutMs: 1_000,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    const closed = nextClose(socket);
+
+    socket.send(
+      JSON.stringify(clientMessage('session.authenticate', { token: room.hostToken })),
+    );
+    await blocked.started;
+    const chunkLength = Math.floor(MAX_PENDING_FRAME_BYTES / 3) + 1;
+    expect(chunkLength).toBeLessThan(1_100_000);
+    socket.send('x'.repeat(chunkLength));
+    socket.send('y'.repeat(chunkLength));
+    socket.send('z'.repeat(chunkLength));
+
+    try {
+      expect(await closed).toEqual({ code: 1013, reason: 'Try again later' });
+    } finally {
+      blocked.releaseGate();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(blocked.store.getCalls).toBe(1);
+    expect(registry.roomCount).toBe(0);
+  });
+
+  it('releases authenticated ownership once across socket error and close cleanup', async () => {
+    const registry = new ConnectionRegistry();
+    const release = vi.spyOn(registry, 'release');
+    const app = await appForTest({ registry });
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+    const closed = nextClose(socket);
+
+    socket.send('x'.repeat(1_200_000));
+
+    expect((await closed).code).toBe(1009);
+    await vi.waitFor(() => expect(registry.roomCount).toBe(0), { timeout: 500 });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it('catches asynchronous listener failures without logging raw error details', async () => {
     const capture = logCapture();
     const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
@@ -423,6 +545,15 @@ describe('room WebSocket sessions', () => {
     expect(await closed).toEqual({ code: 1011, reason: 'Internal error' });
     expect(capture.read()).toContain('SocketHandlerError');
     expect(capture.read()).not.toContain('AUTH_DATABASE_SECRET');
+  });
+});
+
+describe('room socket queue bounds', () => {
+  it('counts Buffer, ArrayBuffer, and fragmented Buffer[] payload bytes', () => {
+    expect(rawDataByteLength(Buffer.alloc(3))).toBe(3);
+    expect(rawDataByteLength(new Uint8Array(4).buffer)).toBe(4);
+    expect(rawDataByteLength([Buffer.alloc(2), Buffer.alloc(5)])).toBe(7);
+    expect(MAX_PENDING_FRAME_BYTES).toBeGreaterThan(1_100_000);
   });
 });
 

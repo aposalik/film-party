@@ -835,20 +835,26 @@ For `/v1/rooms/:roomId/socket`:
 
 1. Reject every query string with close code 4400; never read credentials from query or headers.
 2. Start a five-second, unref'ed authentication timer (shorter only through test injection).
-3. Parse JSON and validate every frame with `ClientMessageSchema`.
-4. Before authentication, require `session.authenticate` as the first valid message.
-5. Map both unknown rooms and invalid credentials to the same generic 4403 close.
-6. Atomically claim the authenticated role; reject duplicates with 4409 without replacing the
-   current owner.
-7. Clear the timer, send a schema-validated `session.authenticated`, then broadcast a validated
+3. Before enqueueing, measure `Buffer`, `ArrayBuffer`, and fragmented `Buffer[]` frames and
+   enforce both a 16-frame pending cap and a 2.2 MB aggregate pending-byte cap. Increment
+   counters before enqueue and decrement them in `finally`; overflow closes generically with
+   1013 and is never enqueued.
+4. Parse JSON and validate every accepted frame with `ClientMessageSchema`.
+5. Before authentication, require `session.authenticate` as the first valid message.
+6. Map both unknown rooms and invalid credentials to the same generic 4403 close.
+7. Atomically claim the authenticated role; reject duplicates with 4409 without replacing the
+   current owner. Re-check terminal state and `OPEN` after awaited authentication before claim.
+8. Clear the timer, send a schema-validated `session.authenticated`, then broadcast a validated
    `presence.snapshot`.
-8. Return `error.protocol` with `MESSAGE_NOT_ENABLED` for valid Task 6 messages. Repeated auth
+9. Return `error.protocol` with `MESSAGE_NOT_ENABLED` for valid Task 6 messages. Repeated auth
    receives a generic protocol error and cannot change identity.
-9. On malformed JSON/schema, send one generic validated protocol error when writable, then
-   close 4400 without parser, Zod, token, or role-secret detail.
-10. Serialize/catch async message work so listener failures cannot become unhandled rejections.
-11. On close/error, clear the timer, exact-release the socket, and broadcast presence only when
-    ownership changed.
+10. On malformed JSON/schema, send one generic validated protocol error when writable, then
+    close 4400 without parser, Zod, token, or role-secret detail.
+11. Serialize/catch async message work so listener failures cannot become unhandled rejections.
+12. Use one idempotent terminal/disposed path for timeout, protocol/auth/duplicate/query/queue
+    overflow/internal-error closes, socket close, and socket error. It clears the timer,
+    exact-releases ownership once, closes safely, ignores new frames, and makes queued callbacks
+    drain without application work after the in-flight await returns.
 
 Create every outbound envelope through one helper that adds protocol version 1, a UUID event
 ID, and the injected clock's ISO timestamp, then calls `ServerMessageSchema.parse` before send.
@@ -869,6 +875,11 @@ Add deterministic tests for:
 - exact-socket release semantics, including stale release protection;
 - `MESSAGE_NOT_ENABLED` without relay and repeated auth without identity mutation;
 - oversized inbound payload closure and outbound backpressure refusal/1013 closure;
+- blocked authentication followed by a frame-count flood: generic 1013 overflow, bounded queue,
+  registry cleanup, and only the in-flight store call after gate release;
+- aggregate pending-byte overflow using individually valid-size WebSocket frames;
+- byte accounting for `Buffer`, `ArrayBuffer`, and fragmented `Buffer[]` payloads;
+- idempotent close/error disposal with exactly-once identity-safe release;
 - validation of every observed outbound event with `ServerMessageSchema`;
 - complete client, app, and timer cleanup without fixed sleeps or hanging handles.
 
@@ -884,7 +895,7 @@ npm run typecheck -w @watch-together/backend
 npm run build -w @watch-together/backend
 npm test -w @watch-together/protocol
 git diff --check
-git commit -m "feat(backend): authenticate room sockets"
+git commit -m "fix(backend): bound socket message queues"
 ```
 
 ## Task 6: Relay signaling/chat and enforce authoritative playback

@@ -12,6 +12,10 @@ import type { RoomService } from '../rooms/room-service.js';
 import type { ConnectionRegistry } from './connection-registry.js';
 
 export const DEFAULT_SOCKET_AUTH_TIMEOUT_MS = 5_000;
+/** Includes the frame currently being processed and all queued frames. */
+export const MAX_PENDING_FRAME_COUNT = 16;
+/** Allows one maximum-size SDP frame plus bounded control-message headroom. */
+export const MAX_PENDING_FRAME_BYTES = 2_200_000;
 
 type ServerMessageInput = ServerMessage extends infer Message
   ? Message extends ServerMessage
@@ -44,8 +48,19 @@ function closeSafely(socket: WebSocket, code: number, reason: string): void {
   try {
     socket.close(code, reason);
   } catch {
-    // Closing is best-effort when the transport has already failed.
+    try {
+      socket.terminate();
+    } catch {
+      // The transport is already terminal.
+    }
   }
+}
+
+export function rawDataByteLength(data: WebSocket.RawData): number {
+  if (Array.isArray(data)) {
+    return data.reduce((total, chunk) => total + chunk.byteLength, 0);
+  }
+  return data.byteLength;
 }
 
 export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (app, options) => {
@@ -57,6 +72,9 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
       let actor: { role: ActorRole } | undefined;
       let authTimer: ReturnType<typeof setTimeout> | undefined;
       let messageQueue = Promise.resolve();
+      let pendingFrameCount = 0;
+      let pendingFrameBytes = 0;
+      let disposed = false;
 
       const clearAuthTimer = () => {
         if (authTimer) clearTimeout(authTimer);
@@ -76,11 +94,14 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         );
       };
 
-      const release = () => {
+      const dispose = (close?: { code: number; reason: string }) => {
+        if (disposed) return;
+        disposed = true;
         clearAuthTimer();
         if (actor && options.registry.release(roomId, actor.role, socket)) {
           broadcastPresence();
         }
+        if (close) closeSafely(socket, close.code, close.reason);
       };
 
       const sendProtocolError = (code: 'INVALID_MESSAGE' | 'MESSAGE_NOT_ENABLED') => {
@@ -97,20 +118,21 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         );
       };
 
-      socket.on('close', release);
-      socket.on('error', release);
+      socket.on('close', () => dispose());
+      socket.on('error', () => dispose({ code: 1011, reason: 'Internal error' }));
 
       if (request.raw.url?.includes('?')) {
-        closeSafely(socket, 4400, 'Query not allowed');
+        dispose({ code: 4400, reason: 'Query not allowed' });
         return;
       }
 
       authTimer = setTimeout(() => {
-        closeSafely(socket, 4401, 'Authentication required');
+        dispose({ code: 4401, reason: 'Authentication required' });
       }, options.authTimeoutMs);
       authTimer.unref();
 
       const handleMessage = async (data: WebSocket.RawData, isBinary: boolean): Promise<void> => {
+        if (disposed) return;
         let decoded: unknown;
         if (!isBinary) {
           try {
@@ -123,13 +145,13 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
         const parsed = ClientMessageSchema.safeParse(decoded);
         if (!parsed.success) {
           sendProtocolError('INVALID_MESSAGE');
-          closeSafely(socket, 4400, 'Invalid message');
+          dispose({ code: 4400, reason: 'Invalid message' });
           return;
         }
 
         if (!actor) {
           if (parsed.data.type !== 'session.authenticate') {
-            closeSafely(socket, 4401, 'Authentication required');
+            dispose({ code: 4401, reason: 'Authentication required' });
             return;
           }
 
@@ -141,21 +163,21 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
             );
           } catch (error) {
             if (error instanceof RoomDomainError) {
-              closeSafely(socket, 4403, 'Authentication failed');
+              dispose({ code: 4403, reason: 'Authentication failed' });
               return;
             }
             throw error;
           }
 
-          if (socket.readyState !== WebSocket.OPEN) return;
+          if (disposed || socket.readyState !== WebSocket.OPEN) return;
           if (!options.registry.claim(roomId, authenticated.role, socket)) {
-            closeSafely(socket, 4409, 'Role already connected');
+            dispose({ code: 4409, reason: 'Role already connected' });
             return;
           }
 
           actor = { role: authenticated.role };
           clearAuthTimer();
-          options.registry.send(
+          const sent = options.registry.send(
             socket,
             serverEvent(
               {
@@ -168,6 +190,10 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
               options.now,
             ),
           );
+          if (!sent) {
+            dispose({ code: 1013, reason: 'Try again later' });
+            return;
+          }
           broadcastPresence();
           return;
         }
@@ -181,15 +207,33 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
       };
 
       socket.on('message', (data, isBinary) => {
+        if (disposed) return;
+        const frameBytes = rawDataByteLength(data);
+        const exceedsCount = pendingFrameCount + 1 > MAX_PENDING_FRAME_COUNT;
+        const exceedsBytes = frameBytes > MAX_PENDING_FRAME_BYTES - pendingFrameBytes;
+        if (exceedsCount || exceedsBytes) {
+          dispose({ code: 1013, reason: 'Try again later' });
+          return;
+        }
+
+        pendingFrameCount += 1;
+        pendingFrameBytes += frameBytes;
         messageQueue = messageQueue
-          .then(() => handleMessage(data, isBinary))
+          .then(() => {
+            if (disposed) return;
+            return handleMessage(data, isBinary);
+          })
           .catch(() => {
+            if (disposed) return;
             request.log.error(
               { errorName: 'SocketHandlerError', requestId: request.id },
               'socket message failed',
             );
-            closeSafely(socket, 1011, 'Internal error');
-            release();
+            dispose({ code: 1011, reason: 'Internal error' });
+          })
+          .finally(() => {
+            pendingFrameCount -= 1;
+            pendingFrameBytes -= frameBytes;
           });
       });
     },
