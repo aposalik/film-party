@@ -1,7 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { buildApp } from '../src/app.js';
 import { ConfigSchema } from '../src/config.js';
+import { InMemoryRoomStore } from '../src/rooms/in-memory-room-store.js';
 import { createTestApp, TEST_NOW } from './helpers/test-app.js';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -53,6 +56,22 @@ function fakeToken(): string {
   return randomBytes(32).toString('base64url');
 }
 
+function logCapture() {
+  const stream = new PassThrough();
+  stream.setEncoding('utf8');
+  let output = '';
+  stream.on('data', (chunk: string) => {
+    output += chunk;
+  });
+  return { stream, read: () => output };
+}
+
+class FailingRoomStore extends InMemoryRoomStore {
+  override async consumeInvite(): Promise<never> {
+    throw new Error('DB_PASSWORD=leaked');
+  }
+}
+
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
 });
@@ -62,7 +81,7 @@ describe('ConfigSchema', () => {
     expect(ConfigSchema.parse({ PATH: '/usr/bin' })).toEqual({
       PORT: 3000,
       HOST: '127.0.0.1',
-      PUBLIC_BASE_URL: 'http://localhost:3000',
+      PUBLIC_BASE_URL: 'http://localhost:3000/',
     });
   });
 
@@ -74,10 +93,22 @@ describe('ConfigSchema', () => {
     expect(() => ConfigSchema.parse({ PORT })).toThrow(z.ZodError);
   });
 
+  it('canonicalizes safe root and path-prefix base URLs through URL', () => {
+    expect(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://WATCH.example:443' }).PUBLIC_BASE_URL).toBe(
+      'https://watch.example/',
+    );
+    expect(
+      ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example/app path' }).PUBLIC_BASE_URL,
+    ).toBe('https://watch.example/app%20path');
+  });
+
   it.each([
     'ftp://watch.example',
     'https://user:password@watch.example',
+    'https://watch.example/?invite=secret',
+    'https://watch.example/?',
     'https://watch.example/#secret',
+    'https://watch.example/#',
     'not-a-url',
   ])('rejects unsafe public base URL %s', (PUBLIC_BASE_URL) => {
     expect(() => ConfigSchema.parse({ PUBLIC_BASE_URL })).toThrow(z.ZodError);
@@ -108,17 +139,25 @@ describe('room HTTP routes', () => {
     expect(response.body).not.toMatch(/hash/i);
   });
 
-  it('uses the injected clock and avoids a double slash in invite URLs', async () => {
+  it.each([
+    ['root URL', 'https://watch.example', '/join/'],
+    ['root URL with slash', 'https://watch.example/', '/join/'],
+    ['path prefix', 'https://watch.example/watch', '/watch/join/'],
+    ['path prefix with slash', 'https://watch.example/watch/', '/watch/join/'],
+  ])('constructs invite URLs safely from a %s', async (_name, PUBLIC_BASE_URL, pathPrefix) => {
     const injectedNow = new Date('2030-01-02T03:04:05.000Z');
     const app = await appForTest({
-      config: { PUBLIC_BASE_URL: 'https://watch.example/' },
+      config: { PUBLIC_BASE_URL },
       now: () => injectedNow,
     });
 
     const room = await createRoom(app);
+    const inviteUrl = new URL(room.inviteUrl);
 
     expect(room.inviteExpiresAt).toBe('2030-01-02T03:14:05.000Z');
-    expect(room.inviteUrl).toContain('https://watch.example/join/');
+    expect(inviteUrl.pathname).toBe(`${pathPrefix}${room.roomId}`);
+    expect(inviteUrl.search).toBe('');
+    expect(inviteUrl.hash).toBe(`#token=${inviteTokenFrom(room.inviteUrl)}`);
     expect(room.inviteUrl).not.toContain('watch.example//join');
   });
 
@@ -205,6 +244,62 @@ describe('room HTTP routes', () => {
 
     expect(response.statusCode).toBe(404);
     expect(ErrorResponseSchema.parse(response.json())).toEqual({ code: 'ROOM_NOT_FOUND' });
+  });
+
+  it('returns a generic 500 and never logs an unexpected error secret', async () => {
+    const capture = logCapture();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      store: new FailingRoomStore(),
+      now: () => TEST_NOW,
+      loggerStream: capture.stream,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: { roomId: room.roomId, inviteToken: inviteTokenFrom(room.inviteUrl) },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ code: 'INTERNAL_ERROR' });
+    expect(response.body).not.toContain('DB_PASSWORD=leaked');
+    expect(capture.read()).not.toContain('DB_PASSWORD=leaked');
+    expect(capture.read()).toContain('UnexpectedError');
+  });
+
+  it('strips query strings from production-style request logs', async () => {
+    const capture = logCapture();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      now: () => TEST_NOW,
+      loggerStream: capture.stream,
+    });
+    await app.ready();
+    apps.push(app);
+
+    await app.inject({ method: 'POST', url: '/v1/rooms?inviteToken=LEAKME' });
+    const logs = capture.read();
+
+    expect(logs).not.toContain('LEAKME');
+    expect(logs).not.toContain('inviteToken=');
+    expect(logs).toContain('/v1/rooms');
+    expect(logs).toContain('POST');
+  });
+
+  it('preserves a safe 415 response for unsupported content types', async () => {
+    const app = await appForTest();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      headers: { 'content-type': 'application/xml' },
+      payload: '<join />',
+    });
+
+    expect(response.statusCode).toBe(415);
+    expect(response.json()).toEqual({ code: 'INVALID_REQUEST' });
   });
 
   it.each([

@@ -113,6 +113,19 @@ describe('RoomService', () => {
     });
   });
 
+  it('builds the join path with URL semantics instead of placing it in query or fragment data', async () => {
+    const { service } = setup();
+
+    const created = await service.createRoom(
+      'https://watch.example/prefix/?redirect=/old-join#old-fragment',
+    );
+    const inviteUrl = new URL(created.inviteUrl);
+
+    expect(inviteUrl.pathname).toBe(`/prefix/join/${created.roomId}`);
+    expect(inviteUrl.search).toBe('');
+    expect(inviteUrl.hash).toBe(`#token=${created.viewerInviteToken}`);
+  });
+
   it('stores hashes and never stores returned plaintext credentials', async () => {
     const { service, store, tokens } = setup();
     const created = await service.createRoom('https://watch.example/');

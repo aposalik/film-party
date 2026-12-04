@@ -36,7 +36,11 @@ export class RoomService {
     const host = this.tokens.issue();
     const invite = this.tokens.issue();
     const inviteExpiresAtMs = createdAt.getTime() + INVITE_TTL_MS;
-    const baseUrl = publicBaseUrl.replace(/\/+$/, '');
+    const inviteUrl = new URL(publicBaseUrl);
+    const basePath = inviteUrl.pathname.replace(/\/+$/, '');
+    inviteUrl.pathname = `${basePath}/join/${roomId}`;
+    inviteUrl.search = '';
+    inviteUrl.hash = `token=${invite.plaintext}`;
 
     const record: RoomRecord = {
       id: roomId,
@@ -65,7 +69,7 @@ export class RoomService {
       roomId,
       hostToken: host.plaintext,
       viewerInviteToken: invite.plaintext,
-      inviteUrl: `${baseUrl}/join/${roomId}#token=${invite.plaintext}`,
+      inviteUrl: inviteUrl.toString(),
       inviteExpiresAt: new Date(inviteExpiresAtMs).toISOString(),
     };
   }

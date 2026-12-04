@@ -575,12 +575,14 @@ Expected: focused and regression tests pass, test-aware typecheck proves union n
 - Create: `apps/backend/src/routes/room-routes.ts`
 - Create: `apps/backend/src/app.ts`
 - Create: `apps/backend/src/server.ts`
+- Modify: `apps/backend/src/rooms/room-service.ts`
 - Create: `apps/backend/test/helpers/test-app.ts`
 - Test: `apps/backend/test/room-routes.test.ts`
+- Test: `apps/backend/test/room-service.test.ts`
 
 - [ ] **Step 1: Write failing config and HTTP route tests**
 
-Cover configuration defaults, string port coercion, invalid ports, and rejection of non-HTTP(S), credential-bearing, fragmented, or malformed public URLs. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, trailing-slash normalization, and a deterministic injected clock. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
+Cover configuration defaults, string port coercion, invalid ports, URL canonicalization, and rejection of non-HTTP(S), credential-bearing, query-delimited (including empty `?`), fragment-delimited (including empty `#`), or malformed public URLs. Cover root and path-prefix invite URLs with and without trailing slashes, ensuring `/join` is never placed inside query/fragment data. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, and a deterministic injected clock. Inject a failing store whose secret-bearing error must produce a generic 500 response and secret-free logs; capture production-style logs to prove query strings are stripped while method/path remain; verify Fastify 4xx parser errors retain their status with a safe body. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
 
 ```ts
 const CreatedRoomResponseSchema = z.object({
@@ -607,7 +609,7 @@ Run: `npm test -w @watch-together/backend -- room-routes.test.ts`
 
 Expected: FAIL with a missing `src/config.js`/composition-root module before any Task 4 production code exists.
 
-- [ ] **Step 3: Implement validated runtime configuration**
+- [ ] **Step 3: Implement validated runtime configuration and URL-based invite construction**
 
 ```ts
 // apps/backend/src/config.ts
@@ -616,18 +618,28 @@ const PublicBaseUrlSchema = z.url().superRefine((value, context) => {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol)) context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must use http or https' });
   if (url.username !== '' || url.password !== '') context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain credentials' });
-  if (url.hash !== '') context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain a fragment' });
-});
+  if (value.includes('?')) context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain a query delimiter' });
+  if (value.includes('#')) context.addIssue({ code: 'custom', message: 'PUBLIC_BASE_URL must not contain a fragment delimiter' });
+}).transform((value) => new URL(value).toString());
 
 export const ConfigSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
   HOST: z.string().trim().min(1).max(255).default('127.0.0.1'),
-  PUBLIC_BASE_URL: PublicBaseUrlSchema.default('http://localhost:3000'),
+  PUBLIC_BASE_URL: PublicBaseUrlSchema.prefault('http://localhost:3000'),
 });
 export type AppConfig = z.infer<typeof ConfigSchema>;
 ```
 
-Do not make the object strict because it parses `process.env`, which contains unrelated keys.
+```ts
+// apps/backend/src/rooms/room-service.ts
+const inviteUrl = new URL(publicBaseUrl);
+const basePath = inviteUrl.pathname.replace(/\/+$/, '');
+inviteUrl.pathname = `${basePath}/join/${roomId}`;
+inviteUrl.search = '';
+inviteUrl.hash = `token=${invite.plaintext}`;
+```
+
+Do not make the config object strict because it parses `process.env`, which contains unrelated keys. Detect raw delimiters before URL normalization because `URL.search`/`URL.hash` are empty for bare `?`/`#`. Preserve intentional path prefixes while constructing the join pathname with URL semantics.
 
 - [ ] **Step 4: Implement the dependency-injected composition root**
 
@@ -638,19 +650,40 @@ export interface BuildAppDependencies {
   tokens?: TokenService;
   now?: () => Date;
   logger?: false;
+  loggerStream?: LogStream; // narrow test-only capture seam; production config is fixed
 }
 
-export function buildApp(config: AppConfig, dependencies: BuildAppDependencies = {}): FastifyInstance {
-  const app = Fastify({
-    logger: dependencies.logger === false ? false : {
-      redact: { paths: ['req.headers.authorization', 'req.body'], censor: '[REDACTED]' },
+const PRODUCTION_LOGGER = {
+  redact: { paths: ['req.headers.authorization', 'req.headers.cookie', 'req.body'], censor: '[REDACTED]' },
+  serializers: {
+    req(request) {
+      const queryStart = request.url.indexOf('?');
+      return { method: request.method, url: queryStart === -1 ? request.url : request.url.slice(0, queryStart) };
     },
-  });
+  },
+};
+
+export function buildApp(config: AppConfig, dependencies: BuildAppDependencies = {}): FastifyInstance {
+  const logger = dependencies.logger === false
+    ? false
+    : dependencies.loggerStream
+      ? { ...PRODUCTION_LOGGER, stream: dependencies.loggerStream }
+      : PRODUCTION_LOGGER;
+  const app = Fastify({ logger });
   const rooms = new RoomService(
     dependencies.store ?? new InMemoryRoomStore(),
     dependencies.tokens ?? new TokenService(),
     dependencies.now ?? (() => new Date()),
   );
+
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode = error.statusCode;
+    if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
+      return reply.code(statusCode).send({ code: 'INVALID_REQUEST' });
+    }
+    request.log.error({ errorName: 'UnexpectedError', requestId: request.id }, 'request failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  });
 
   app.register(websocket); // registration only; Task 5 owns all socket routes and handlers
   app.register(roomRoutes, { roomService: rooms, publicBaseUrl: config.PUBLIC_BASE_URL });
@@ -658,7 +691,7 @@ export function buildApp(config: AppConfig, dependencies: BuildAppDependencies =
 }
 ```
 
-Redacting the entire request body protects `inviteToken` recursively. Do not log returned host/viewer credentials or invite URLs explicitly.
+Redacting the entire request body protects `inviteToken` recursively; authorization and cookies are also redacted. The request serializer preserves method/path diagnostics but strips query strings before any request log is emitted. Never log unknown error messages/stacks or returned host/viewer credentials/invite URLs explicitly. Preserve Fastify-generated 4xx status codes with a generic `INVALID_REQUEST` body; return only `INTERNAL_ERROR` for unexpected 5xx failures.
 
 - [ ] **Step 5: Implement strict room routes and deterministic error translation**
 
@@ -738,10 +771,10 @@ npm run build -w @watch-together/backend
 npm test -w @watch-together/protocol
 git diff --check
 git diff --stat
-git commit -m "feat(backend): expose room lifecycle API"
+git commit -m "fix(backend): harden HTTP error handling"
 ```
 
-Expected: create returns `201` without a duplicate `viewerInviteToken`; join returns `200` once; replay `409`; expired `410`; wrong invite `401`; unknown room `404`; invalid/extra input `400`. Existing room-domain tests stay green. Scope contains no socket route, signaling, chat, delete-room endpoint, health endpoint, cleanup timer, or Flutter/Swift code.
+Expected: create returns `201` without a duplicate `viewerInviteToken`; join returns `200` once; replay `409`; expired `410`; wrong invite `401`; unknown room `404`; invalid/extra input `400`. Unsafe base URLs are rejected before canonicalization, safe path prefixes produce correct invite paths, unknown failures return a secret-free generic `500`, Fastify parser failures retain safe 4xx statuses, and production-style logs contain no raw query/body/authorization/cookie secrets. Existing room-domain tests stay green. Scope contains no socket route, signaling, chat, delete-room endpoint, health endpoint, cleanup timer, or Flutter/Swift code.
 
 
 ## Task 5: Authenticate WebSockets and publish presence
