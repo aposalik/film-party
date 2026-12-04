@@ -582,7 +582,7 @@ Expected: focused and regression tests pass, test-aware typecheck proves union n
 
 - [ ] **Step 1: Write failing config and HTTP route tests**
 
-Cover configuration defaults, string port coercion, invalid ports, URL canonicalization, and rejection of non-HTTP(S), credential-bearing, query-delimited (including empty `?`), fragment-delimited (including empty `#`), or malformed public URLs. Cover root and path-prefix invite URLs with and without trailing slashes, ensuring `/join` is never placed inside query/fragment data. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, and a deterministic injected clock. Inject a failing store whose secret-bearing error must produce a generic 500 response and secret-free logs; capture production-style logs to prove query strings are stripped while method/path remain; verify Fastify 4xx parser errors retain their status with a safe body. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
+Cover configuration defaults, string port coercion, invalid ports, URL canonicalization, and rejection of non-HTTP(S), credential-bearing, query-delimited (including empty `?`), fragment-delimited (including empty `#`), or malformed public URLs. Cover root and path-prefix invite URLs with and without trailing slashes, ensuring `/join` is never placed inside query/fragment data. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, and a deterministic injected clock. Inject a failing store whose secret-bearing error must produce a generic 500 response and secret-free logs; capture production-style logs to prove query strings are stripped while method/path remain; verify Fastify 4xx parser errors retain their status with a safe body. Exercise both an unmatched path and an unsupported method with query-string secrets, requiring a fixed `{ code: 'NOT_FOUND' }` response and secret-free logs, while confirming normal domain error mappings remain unchanged. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
 
 ```ts
 const CreatedRoomResponseSchema = z.object({
@@ -684,6 +684,9 @@ export function buildApp(config: AppConfig, dependencies: BuildAppDependencies =
     request.log.error({ errorName: 'UnexpectedError', requestId: request.id }, 'request failed');
     return reply.code(500).send({ code: 'INTERNAL_ERROR' });
   });
+  app.setNotFoundHandler((_request, reply) => {
+    return reply.code(404).send({ code: 'NOT_FOUND' });
+  });
 
   app.register(websocket); // registration only; Task 5 owns all socket routes and handlers
   app.register(roomRoutes, { roomService: rooms, publicBaseUrl: config.PUBLIC_BASE_URL });
@@ -691,7 +694,7 @@ export function buildApp(config: AppConfig, dependencies: BuildAppDependencies =
 }
 ```
 
-Redacting the entire request body protects `inviteToken` recursively; authorization and cookies are also redacted. The request serializer preserves method/path diagnostics but strips query strings before any request log is emitted. Never log unknown error messages/stacks or returned host/viewer credentials/invite URLs explicitly. Preserve Fastify-generated 4xx status codes with a generic `INVALID_REQUEST` body; return only `INTERNAL_ERROR` for unexpected 5xx failures.
+Redacting the entire request body protects `inviteToken` recursively; authorization and cookies are also redacted. The request serializer preserves method/path diagnostics but strips query strings before any request log is emitted. Never log unknown error messages/stacks or returned host/viewer credentials/invite URLs explicitly. Preserve Fastify-generated 4xx status codes with a generic `INVALID_REQUEST` body; return only `INTERNAL_ERROR` for unexpected 5xx failures. Fastify's default not-found response reflects the request target and bypasses `setErrorHandler`, so override it with a fixed `404 { code: 'NOT_FOUND' }` body for unmatched paths and unsupported methods.
 
 - [ ] **Step 5: Implement strict room routes and deterministic error translation**
 
@@ -771,10 +774,10 @@ npm run build -w @watch-together/backend
 npm test -w @watch-together/protocol
 git diff --check
 git diff --stat
-git commit -m "fix(backend): harden HTTP error handling"
+git commit -m "fix(backend): sanitize not-found responses"
 ```
 
-Expected: create returns `201` without a duplicate `viewerInviteToken`; join returns `200` once; replay `409`; expired `410`; wrong invite `401`; unknown room `404`; invalid/extra input `400`. Unsafe base URLs are rejected before canonicalization, safe path prefixes produce correct invite paths, unknown failures return a secret-free generic `500`, Fastify parser failures retain safe 4xx statuses, and production-style logs contain no raw query/body/authorization/cookie secrets. Existing room-domain tests stay green. Scope contains no socket route, signaling, chat, delete-room endpoint, health endpoint, cleanup timer, or Flutter/Swift code.
+Expected: create returns `201` without a duplicate `viewerInviteToken`; join returns `200` once; replay `409`; expired `410`; wrong invite `401`; unknown room `404`; invalid/extra input `400`. Unsafe base URLs are rejected before canonicalization, safe path prefixes produce correct invite paths, unknown failures return a secret-free generic `500`, Fastify parser failures retain safe 4xx statuses, unmatched paths/unsupported methods return fixed non-reflective `404` bodies, and production-style logs contain no raw query/body/authorization/cookie secrets. Existing room-domain tests stay green. Scope contains no socket route, signaling, chat, delete-room endpoint, health endpoint, cleanup timer, or Flutter/Swift code.
 
 
 ## Task 5: Authenticate WebSockets and publish presence

@@ -288,6 +288,53 @@ describe('room HTTP routes', () => {
     expect(logs).toContain('POST');
   });
 
+  it.each([
+    ['unmatched path', '/missing?inviteToken=LEAKME', '/missing'],
+    ['unsupported method', '/v1/rooms?inviteToken=LEAKME', '/v1/rooms'],
+  ])('returns a fixed secret-free 404 for an %s', async (_name, url, safePath) => {
+    const capture = logCapture();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      now: () => TEST_NOW,
+      loggerStream: capture.stream,
+    });
+    await app.ready();
+    apps.push(app);
+
+    const response = await app.inject({ method: 'GET', url });
+    const logs = capture.read();
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({ code: 'NOT_FOUND' });
+    expect(response.body).not.toContain('LEAKME');
+    expect(response.body).not.toContain('inviteToken=');
+    expect(logs).not.toContain('LEAKME');
+    expect(logs).not.toContain('inviteToken=');
+    expect(logs).toContain(safePath);
+    expect(logs).toContain('GET');
+  });
+
+  it('keeps domain error mappings unchanged with production-style logging', async () => {
+    const capture = logCapture();
+    const app = buildApp(ConfigSchema.parse({ PUBLIC_BASE_URL: 'https://watch.example' }), {
+      now: () => TEST_NOW,
+      loggerStream: capture.stream,
+    });
+    await app.ready();
+    apps.push(app);
+    const room = await createRoom(app);
+    const wrongInvite = fakeToken();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/rooms/join',
+      payload: { roomId: room.roomId, inviteToken: wrongInvite },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ code: 'INVALID_INVITE' });
+    expect(capture.read()).not.toContain(wrongInvite);
+  });
+
   it('preserves a safe 415 response for unsupported content types', async () => {
     const app = await appForTest();
 

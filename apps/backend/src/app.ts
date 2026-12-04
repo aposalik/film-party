@@ -66,6 +66,9 @@ export function buildApp(
     );
     return reply.code(500).send({ code: 'INTERNAL_ERROR' });
   });
+  app.setNotFoundHandler((_request, reply) => {
+    return reply.code(404).send({ code: 'NOT_FOUND' });
+  });
 
   app.register(websocket);
   app.register(roomRoutes, {
