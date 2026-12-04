@@ -82,6 +82,8 @@ describe('ConfigSchema', () => {
       PORT: 3000,
       HOST: '127.0.0.1',
       PUBLIC_BASE_URL: 'http://localhost:3000/',
+      TURN_URLS: [],
+      TURN_TTL_SECONDS: 3_600,
     });
   });
 

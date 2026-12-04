@@ -17,7 +17,10 @@ import { InMemoryRoomStore } from './rooms/in-memory-room-store.js';
 import { RoomService } from './rooms/room-service.js';
 import type { RoomStore } from './rooms/room-store.js';
 import { roomRoutes } from './routes/room-routes.js';
+import { testClientRoutes } from './routes/test-client-routes.js';
+import { turnRoutes } from './routes/turn-routes.js';
 import { TokenService } from './security/token-service.js';
+
 
 const PRODUCTION_LOGGER = {
   redact: {
@@ -128,6 +131,7 @@ export function buildApp(
     reply.header('Cache-Control', 'no-store');
     return { status: 'ok', protocolVersion: 1 } as const;
   });
+  app.register(testClientRoutes);
 
   app.register(websocket, {
     options: { maxPayload: MAX_INBOUND_PAYLOAD_BYTES },
@@ -150,6 +154,16 @@ export function buildApp(
     httpGuard,
     now,
   });
+  if (config.TURN_SECRET && config.TURN_URLS.length > 0) {
+    app.register(turnRoutes, {
+      roomService,
+      httpGuard,
+      turnSecret: config.TURN_SECRET,
+      turnUrls: config.TURN_URLS,
+      turnTtlSeconds: config.TURN_TTL_SECONDS,
+      now,
+    });
+  }
   app.register(roomSocketRoutes, {
     roomService,
     registry,

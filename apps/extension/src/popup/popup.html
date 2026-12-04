@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Watch Together</title>
+    <style>
+      :root { color-scheme: dark; --accent: #ff8f45; --ok: #b9f36b; --danger: #ff6259; }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      body {
+        width: 356px;
+        min-height: 330px;
+        margin: 0;
+        padding: 20px;
+        color: #e9e4d8;
+        background: radial-gradient(circle at 90% 0, rgba(255,143,69,.16), transparent 180px), #0b0d0c;
+        font: 12px/1.5 "SFMono-Regular", Menlo, monospace;
+      }
+      header { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; }
+      .mark { display: grid; place-items: center; width: 34px; height: 34px; color: #0b0d0c; background: var(--accent); font-weight: 900; }
+      h1 { margin: 0; font: 800 20px/1 "Avenir Next Condensed", sans-serif; letter-spacing: .05em; }
+      header p { margin: 4px 0 0; color: #70756f; font-size: 8px; letter-spacing: .12em; }
+      .status { min-height: 42px; margin-bottom: 15px; padding: 11px; color: #9a9e97; background: #111412; border-left: 2px solid #3e433f; }
+      .status[data-tone="ok"] { color: var(--ok); border-color: var(--ok); }
+      .status[data-tone="error"] { color: var(--danger); border-color: var(--danger); }
+      label { display: block; margin-bottom: 6px; color: #777c76; font-size: 9px; letter-spacing: .08em; }
+      input { width: 100%; min-height: 40px; margin-bottom: 12px; padding: 0 10px; color: #e9e4d8; background: #111412; border: 1px solid #2d322e; border-radius: 2px; font: inherit; }
+      button { width: 100%; min-height: 42px; margin-bottom: 8px; border: 1px solid #343a35; border-radius: 2px; color: #e9e4d8; background: #171a18; font: 800 10px/1 monospace; letter-spacing: .08em; cursor: pointer; }
+      button:hover { border-color: var(--accent); }
+      button:disabled { opacity: .4; cursor: wait; }
+      #btn-start { color: #0b0d0c; background: var(--accent); border-color: var(--accent); }
+      #btn-stop { color: var(--danger); }
+      #btn-copy { color: var(--ok); }
+      .room-id { margin: 12px 0 5px; color: var(--accent); font-size: 9px; letter-spacing: .1em; }
+      .invite-url { max-height: 58px; overflow: hidden; color: #666c66; font-size: 9px; overflow-wrap: anywhere; }
+      footer { margin-top: 18px; padding-top: 12px; color: #505550; border-top: 1px solid #242824; font-size: 8px; letter-spacing: .08em; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="mark">WT</div>
+      <div><h1>WATCH TOGETHER</h1><p>CHROME TAB · MOVIE HOST</p></div>
+    </header>
+    <div id="status" class="status" role="status" aria-live="polite">Checking session…</div>
+    <label for="backend-url">CONTROL PLANE URL</label>
+    <input id="backend-url" type="url" value="http://localhost:3000" spellcheck="false" />
+    <button id="btn-start" type="button">START SHARING THIS TAB</button>
+    <button id="btn-stop" type="button" hidden>STOP + END ROOM</button>
+    <button id="btn-copy" type="button" hidden>COPY ANDROID INVITE</button>
+    <div id="room-id" class="room-id" hidden></div>
+    <div id="invite-url" class="invite-url" hidden></div>
+    <footer>No recording · P2P first · TURN fallback</footer>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
