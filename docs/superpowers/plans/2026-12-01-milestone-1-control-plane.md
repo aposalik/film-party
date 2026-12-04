@@ -63,7 +63,7 @@ watch-together/
 - Create: `apps/backend/tsconfig.test.json`
 - Modify: `.gitignore`
 
-- [ ] **Step 1: Create the root workspace configuration**
+- [x] **Step 1: Create the root workspace configuration**
 
 ```json
 {
@@ -106,7 +106,7 @@ watch-together/
 }
 ```
 
-- [ ] **Step 2: Create workspace package manifests**
+- [x] **Step 2: Create workspace package manifests**
 
 ```json
 // packages/protocol/package.json
@@ -181,7 +181,7 @@ watch-together/
 }
 ```
 
-- [ ] **Step 3: Extend `.gitignore`**
+- [x] **Step 3: Extend `.gitignore`**
 
 ```gitignore
 coverage/
@@ -189,7 +189,7 @@ coverage/
 npm-debug.log*
 ```
 
-- [ ] **Step 4: Install and verify the workspace graph**
+- [x] **Step 4: Install and verify the workspace graph**
 
 Run:
 
@@ -200,7 +200,7 @@ npm ls --workspaces --depth=0
 
 Expected: both workspaces are listed; npm exits `0` and creates `package-lock.json`.
 
-- [ ] **Step 5: Commit the bootstrap**
+- [x] **Step 5: Commit the bootstrap**
 
 ```bash
 git add package.json package-lock.json tsconfig.base.json packages apps .gitignore
@@ -215,7 +215,7 @@ git commit -m "chore: bootstrap control plane workspace"
 - Create: `packages/protocol/src/index.ts`
 - Test: `packages/protocol/test/messages.test.ts`
 
-- [ ] **Step 1: Write failing contract tests**
+- [x] **Step 1: Write failing contract tests**
 
 ```ts
 // packages/protocol/test/messages.test.ts
@@ -276,13 +276,13 @@ Add regression and boundary coverage for:
 - unknown top-level and nested fields on strict messages;
 - TypeScript-checked `PlaybackCommand` invariants using `satisfies`, `expectTypeOf`, and `@ts-expect-error`: seek requires a target while play/pause reject it.
 
-- [ ] **Step 2: Run the tests and confirm the expected failure**
+- [x] **Step 2: Run the tests and confirm the expected failure**
 
 Run: `npm test -w @watch-together/protocol`
 
 Expected: FAIL because `src/index.ts` and exported schemas do not exist.
 
-- [ ] **Step 3: Implement room and playback schemas**
+- [x] **Step 3: Implement room and playback schemas**
 
 ```ts
 // packages/protocol/src/room.ts
@@ -324,7 +324,7 @@ export type PlaybackState = z.infer<typeof PlaybackStateSchema>;
 export type PlaybackCommand = z.infer<typeof PlaybackCommandSchema>;
 ```
 
-- [ ] **Step 4: Implement client/server message schemas and exports**
+- [x] **Step 4: Implement client/server message schemas and exports**
 
 ```ts
 // packages/protocol/src/messages.ts
@@ -393,7 +393,7 @@ export * from './messages.js';
 export * from './room.js';
 ```
 
-- [ ] **Step 5: Run tests, typecheck, and commit**
+- [x] **Step 5: Run tests, typecheck, and commit**
 
 ```bash
 npm test -w @watch-together/protocol
@@ -580,7 +580,7 @@ Expected: focused and regression tests pass, test-aware typecheck proves union n
 - Test: `apps/backend/test/room-routes.test.ts`
 - Test: `apps/backend/test/room-service.test.ts`
 
-- [ ] **Step 1: Write failing config and HTTP route tests**
+- [x] **Step 1: Write failing config and HTTP route tests**
 
 Cover configuration defaults, string port coercion, invalid ports, URL canonicalization, and rejection of non-HTTP(S), credential-bearing, query-delimited (including empty `?`), fragment-delimited (including empty `#`), or malformed public URLs. Cover root and path-prefix invite URLs with and without trailing slashes, ensuring `/join` is never placed inside query/fragment data. Cover room creation, one-time join, every join error status, strict request validation, response credential boundaries, and a deterministic injected clock. Inject a failing store whose secret-bearing error must produce a generic 500 response and secret-free logs; capture production-style logs to prove query strings are stripped while method/path remain; verify Fastify 4xx parser errors retain their status with a safe body. Exercise both an unmatched path and an unsupported method with query-string secrets, requiring a fixed `{ code: 'NOT_FOUND' }` response and secret-free logs, while confirming normal domain error mappings remain unchanged. Parse injected response bodies with local strict Zod schemas instead of unchecked assumptions.
 
@@ -603,13 +603,13 @@ it('maps invite replay to a stable 409 response', async () => {
 });
 ```
 
-- [ ] **Step 2: Run and verify the TDD failure**
+- [x] **Step 2: Run and verify the TDD failure**
 
 Run: `npm test -w @watch-together/backend -- room-routes.test.ts`
 
 Expected: FAIL with a missing `src/config.js`/composition-root module before any Task 4 production code exists.
 
-- [ ] **Step 3: Implement validated runtime configuration and URL-based invite construction**
+- [x] **Step 3: Implement validated runtime configuration and URL-based invite construction**
 
 ```ts
 // apps/backend/src/config.ts
@@ -641,7 +641,7 @@ inviteUrl.hash = `token=${invite.plaintext}`;
 
 Do not make the config object strict because it parses `process.env`, which contains unrelated keys. Detect raw delimiters before URL normalization because `URL.search`/`URL.hash` are empty for bare `?`/`#`. Preserve intentional path prefixes while constructing the join pathname with URL semantics.
 
-- [ ] **Step 4: Implement the dependency-injected composition root**
+- [x] **Step 4: Implement the dependency-injected composition root**
 
 ```ts
 // apps/backend/src/app.ts
@@ -696,7 +696,7 @@ export function buildApp(config: AppConfig, dependencies: BuildAppDependencies =
 
 Redacting the entire request body protects `inviteToken` recursively; authorization and cookies are also redacted. The request serializer preserves method/path diagnostics but strips query strings before any request log is emitted. Never log unknown error messages/stacks or returned host/viewer credentials/invite URLs explicitly. Preserve Fastify-generated 4xx status codes with a generic `INVALID_REQUEST` body; return only `INTERNAL_ERROR` for unexpected 5xx failures. Fastify's default not-found response reflects the request target and bypasses `setErrorHandler`, so override it with a fixed `404 { code: 'NOT_FOUND' }` body for unmatched paths and unsupported methods.
 
-- [ ] **Step 5: Implement strict room routes and deterministic error translation**
+- [x] **Step 5: Implement strict room routes and deterministic error translation**
 
 ```ts
 const JoinRoomBodySchema = z.object({
@@ -745,7 +745,7 @@ app.post('/v1/rooms/join', async (request, reply) => {
 
 Map only errors that `joinRoom` owns. Unexpected errors and unexpected domain codes must reach Fastify's 500 path rather than being mislabeled as invite failures.
 
-- [ ] **Step 6: Add the deterministic test helper and server entrypoint**
+- [x] **Step 6: Add the deterministic test helper and server entrypoint**
 
 ```ts
 // apps/backend/test/helpers/test-app.ts
@@ -764,7 +764,7 @@ await app.listen({ host: config.HOST, port: config.PORT });
 
 Do not add custom shutdown or cleanup behavior; Task 7 owns lifecycle cleanup.
 
-- [ ] **Step 7: Run all gates, inspect scope, and commit**
+- [x] **Step 7: Run all gates, inspect scope, and commit**
 
 ```bash
 npm test -w @watch-together/backend -- room-routes.test.ts
