@@ -42,10 +42,15 @@ export type AppendChatResult =
   | { status: 'appended'; message: ChatRecord }
   | { status: 'not-found' };
 
+export type EndRoomResult =
+  | { status: 'ended'; endedAtMs: number }
+  | { status: 'not-found' };
+
 export interface RoomStore {
   get(roomId: string): Promise<RoomRecord | undefined>;
   save(record: RoomRecord): Promise<void>;
   delete(roomId: string): Promise<boolean>;
+  endRoom(roomId: string, endedAtMs: number): Promise<EndRoomResult>;
   consumeInvite(input: ConsumeInviteInput): Promise<ConsumeInviteResult>;
   appendChat(input: AppendChatInput): Promise<AppendChatResult>;
   acceptViewerCommand(

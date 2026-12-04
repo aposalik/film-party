@@ -5,11 +5,13 @@ import Fastify, {
   type FastifyServerOptions,
 } from 'fastify';
 import type { AppConfig } from './config.js';
+import { HttpGuard } from './http/http-guard.js';
 import { ConnectionRegistry } from './realtime/connection-registry.js';
 import { RealtimeGuard } from './realtime/realtime-guard.js';
 import {
   DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
   roomSocketRoutes,
+  serverEvent,
 } from './realtime/room-socket.js';
 import { InMemoryRoomStore } from './rooms/in-memory-room-store.js';
 import { RoomService } from './rooms/room-service.js';
@@ -37,14 +39,17 @@ interface LogStream {
 }
 
 const MAX_INBOUND_PAYLOAD_BYTES = 1_100_000;
+const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 
 export interface BuildAppDependencies {
   store?: RoomStore;
   tokens?: TokenService;
   registry?: ConnectionRegistry;
   realtimeGuard?: RealtimeGuard;
+  httpGuard?: HttpGuard;
   now?: () => Date;
   socketAuthTimeoutMs?: number;
+  sweepIntervalMs?: number | false;
   logger?: false;
   loggerStream?: LogStream;
 }
@@ -65,7 +70,36 @@ export function buildApp(
   const registry = dependencies.registry ?? new ConnectionRegistry();
   const realtimeGuard = dependencies.realtimeGuard ?? new RealtimeGuard();
   const now = dependencies.now ?? (() => new Date());
+  const httpGuard = dependencies.httpGuard ?? new HttpGuard({ nowMs: () => now().getTime() });
   const roomService = new RoomService(store, tokens, now);
+  const sweepIntervalMs = dependencies.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+
+  if (sweepIntervalMs !== false && (!Number.isFinite(sweepIntervalMs) || sweepIntervalMs <= 0)) {
+    throw new Error('sweepIntervalMs must be positive or false');
+  }
+
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  let inFlightSweep: Promise<void> | undefined;
+
+  const runSweep = (): void => {
+    if (inFlightSweep) return;
+    let task: Promise<void>;
+    task = (async () => {
+      try {
+        await store.sweep(now().getTime());
+      } catch {
+        app.log.error({ errorName: 'RoomSweepError' }, 'room retention sweep failed');
+      }
+    })().finally(() => {
+      if (inFlightSweep === task) inFlightSweep = undefined;
+    });
+    inFlightSweep = task;
+  };
+
+  if (sweepIntervalMs !== false) {
+    sweepTimer = setInterval(runSweep, sweepIntervalMs);
+    sweepTimer.unref();
+  }
 
   app.setErrorHandler((error: FastifyError, request, reply) => {
     const statusCode = error.statusCode;
@@ -81,6 +115,11 @@ export function buildApp(
   });
   app.setNotFoundHandler((_request, reply) => {
     return reply.code(404).send({ code: 'NOT_FOUND' });
+  });
+
+  app.get('/health', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return { status: 'ok', protocolVersion: 1 } as const;
   });
 
   app.register(websocket, {
@@ -100,6 +139,9 @@ export function buildApp(
   app.register(roomRoutes, {
     roomService,
     publicBaseUrl: config.PUBLIC_BASE_URL,
+    registry,
+    httpGuard,
+    now,
   });
   app.register(roomSocketRoutes, {
     roomService,
@@ -107,6 +149,21 @@ export function buildApp(
     guard: realtimeGuard,
     now,
     authTimeoutMs: dependencies.socketAuthTimeoutMs ?? DEFAULT_SOCKET_AUTH_TIMEOUT_MS,
+  });
+
+  app.addHook('preClose', async () => {
+    if (sweepTimer) clearInterval(sweepTimer);
+    sweepTimer = undefined;
+    await inFlightSweep;
+    registry.closeAll(
+      serverEvent(
+        {
+          type: 'room.ended',
+          payload: { reason: 'server-restart' },
+        },
+        now,
+      ),
+    );
   });
 
   return app;

@@ -84,4 +84,56 @@ export class ConnectionRegistry {
     }
     return sent;
   }
+
+  closeRoom(
+    roomId: string,
+    message: ServerMessage,
+    closeCode = 1000,
+    closeReason = 'Room ended',
+  ): number {
+    const connections = this.rooms.get(roomId);
+    if (!connections) return 0;
+
+    // Remove ownership first. Socket close callbacks then become stale releases
+    // and cannot emit transient presence for a room that is already terminal.
+    this.rooms.delete(roomId);
+    for (const socket of connections.values()) {
+      this.send(socket, message);
+      this.#closeSafely(socket, closeCode, closeReason);
+    }
+    return connections.size;
+  }
+
+  closeAll(
+    message: ServerMessage | ((roomId: string) => ServerMessage),
+    closeCode = 1012,
+    closeReason = 'Service restart',
+  ): number {
+    const rooms = [...this.rooms.entries()];
+    this.rooms.clear();
+
+    let closed = 0;
+    for (const [roomId, connections] of rooms) {
+      const roomMessage = typeof message === 'function' ? message(roomId) : message;
+      for (const socket of connections.values()) {
+        this.send(socket, roomMessage);
+        this.#closeSafely(socket, closeCode, closeReason);
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  #closeSafely(socket: WebSocket, code: number, reason: string): void {
+    if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING) return;
+    try {
+      socket.close(code, reason);
+    } catch {
+      try {
+        socket.terminate();
+      } catch {
+        // The transport is already terminal.
+      }
+    }
+  }
 }

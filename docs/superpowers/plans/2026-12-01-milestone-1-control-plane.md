@@ -1025,195 +1025,68 @@ Inspect the diff for absence of room DELETE routes, health endpoints, sweep inte
 git commit -m "fix(backend): rate limit realtime relays"
 ```
 
-## Task 7: Add lifecycle cleanup, health endpoint, and operator documentation
+## Task 7: Lifecycle cleanup, health, host termination ve operatör dokümantasyonu
 
-**Files:**
+**Gerçekleşen kapsam:** Milestone 1 control plane'in final yaşam döngüsü ve operasyon katmanı. macOS/Android/media capture veya Milestone 2 kapsamı eklenmedi.
+
+**Dosyalar:**
 - Modify: `apps/backend/src/app.ts`
+- Modify: `apps/backend/src/server.ts`
 - Modify: `apps/backend/src/routes/room-routes.ts`
+- Modify: `apps/backend/src/rooms/room-store.ts`
+- Modify: `apps/backend/src/rooms/in-memory-room-store.ts`
 - Modify: `apps/backend/src/rooms/room-service.ts`
 - Modify: `apps/backend/src/realtime/connection-registry.ts`
 - Modify: `apps/backend/src/realtime/room-socket.ts`
+- Modify: `apps/backend/test/helpers/test-app.ts`
+- Create: `apps/backend/src/http/http-guard.ts`
+- Create: `apps/backend/test/http-guard.test.ts`
 - Create: `apps/backend/test/lifecycle.test.ts`
 - Create: `docs/control-plane-development.md`
 - Create: `.env.example`
 
-- [ ] **Step 1: Write failing lifecycle tests**
+- [x] **Step 1: Önce failing lifecycle testlerini yaz ve RED sonucunu kaydet**
 
-```ts
-// apps/backend/test/lifecycle.test.ts
-import { expect, it } from 'vitest';
-import { buildTestApp } from './helpers/test-app.js';
-import { InMemoryRoomStore } from '../src/rooms/in-memory-room-store.js';
+Health ve DELETE route'larının `404` döndüğü; `RoomService.endRoom`, `ConnectionRegistry.closeRoom/closeAll`, sweep scheduler ve HTTP guard'ın bulunmadığı focused run ile doğrulandı. Test kapsamı atomik termination, post-end rejection, exact 15 dakika retention, strict bearer/UUID, host-only DELETE, socket event/close, scheduler overlap/error/close ve admission limitlerini içerir.
 
-it('returns health without exposing room data', async () => {
-  const app = await buildTestApp();
-  const response = await app.inject({ method: 'GET', url: '/health' });
-  expect(response.statusCode).toBe(200);
-  expect(response.json()).toEqual({ status: 'ok', protocolVersion: 1 });
-  await app.close();
-});
+- [x] **Step 2: Atomik oda sonlandırmayı uygula**
 
-it('allows only the host to end a room', async () => {
-  const app = await buildTestApp();
-  const created = (await app.inject({ method: 'POST', url: '/v1/rooms' })).json();
-  const inviteToken = created.inviteUrl.split('#token=')[1];
-  const viewer = (await app.inject({
-    method: 'POST', url: '/v1/rooms/join', payload: { roomId: created.roomId, inviteToken },
-  })).json();
+`RoomStore.endRoom(roomId, endedAtMs)` aktif oda kontrolü ve `endedAtMs` yazımını tek senkron store turn'ünde yapar; bitmiş/eksik oda `not-found` döner. `RoomService.endRoom` bunu `ROOM_NOT_FOUND` domain sonucuna çevirir. Sonlandırma kazandıktan sonra auth/join/chat/command/state mutasyonları reddedilir; kayıt mevcut 15 dakikalık retention sınırına kadar kalır.
 
-  expect((await app.inject({ method: 'DELETE', url: `/v1/rooms/${created.roomId}` })).statusCode).toBe(401);
-  expect((await app.inject({
-    method: 'DELETE', url: `/v1/rooms/${created.roomId}`,
-    headers: { authorization: `Bearer ${viewer.viewerToken}` },
-  })).statusCode).toBe(403);
-  expect((await app.inject({
-    method: 'DELETE', url: `/v1/rooms/${created.roomId}`,
-    headers: { authorization: `Bearer ${created.hostToken}` },
-  })).statusCode).toBe(204);
-  await app.close();
-});
+- [x] **Step 3: Host-only DELETE ve socket lifecycle kapatmasını uygula**
 
-it('deletes ended room data after the retention window', async () => {
-  const store = new InMemoryRoomStore();
-  store.rooms.set('ended-room', {
-    id: 'ended-room', hostActorId: crypto.randomUUID(), viewerActorId: null,
-    hostTokenHash: 'a'.repeat(64), viewerTokenHash: null, inviteTokenHash: null,
-    inviteExpiresAtMs: 0, reconnectExpiresAtMs: null,
-    latestPlayback: { revision: 0, status: 'idle', sourceKind: null, positionMs: 0, durationMs: null, updatedAt: '2026-12-01T00:00:00.000Z' },
-    seenCommandIds: new Set(), chat: [], createdAtMs: 0,
-    endedAtMs: new Date('2026-12-01T00:00:00.000Z').getTime(),
-  });
-  await store.sweep(new Date('2026-12-01T00:16:00.000Z').getTime());
-  expect(store.rooms.size).toBe(0);
-});
-```
+`DELETE /v1/rooms/:roomId` strict UUID ve exact `Bearer <base64url>` parsing kullanır. Eksik/bozuk/geçersiz/bilinmeyen/bitmiş oda credential denemeleri enumeration yapmadan `401 UNAUTHORIZED`, viewer `403 HOST_REQUIRED`, host başarıyla `204` alır. Başarıda şema-geçerli `room.ended {reason:'host-ended'}` gönderilir ve oda socket'leri temiz kapanır.
 
-- [ ] **Step 2: Implement health and controlled cleanup**
+`ConnectionRegistry.closeRoom/closeAll`, close callback'lerinden önce ownership map'lerini temizler; best-effort tek event gönderir, güvenli close/terminate yapar ve kapatılan socket sayısını döndürür. Shutdown kapanışı `server-restart` ve `1012` kullanır.
 
-Add lifecycle methods to the domain and registry:
+- [x] **Step 4: Health, retention scheduler ve graceful shutdown ekle**
 
-```ts
-// RoomService
-async endRoom(roomId: string) {
-  const room = await this.requireRoom(roomId);
-  room.endedAtMs = this.now().getTime();
-  await this.store.save(room);
-}
-```
+`GET /health` yalnızca `{status:'ok', protocolVersion:1}` ve `Cache-Control: no-store` döner. Varsayılan 60 saniyelik unref timer injected `now()` ile sweep yapar, overlap'i atlar ve rejection'ı raw hata olmadan sabit sınıflandırmayla loglar. `preClose`, timer'ı durdurur, in-flight sweep'i bekler ve tüm socket'leri kapatır.
 
-```ts
-// ConnectionRegistry
-closeRoom(roomId: string, message: ServerMessage) {
-  const room = this.sockets.get(roomId);
-  if (!room) return;
-  for (const socket of room.values()) {
-    this.send(socket, message);
-    socket.close(1000, 'room ended');
-  }
-  this.sockets.delete(roomId);
-}
-```
+`server.ts`, varsa root `.env` dosyasını Node 22 built-in API ile (`INIT_CWD` dahil) yükler, config'i doğrular ve `SIGINT`/`SIGTERM` için idempotent `app.close()` çalıştırır.
 
-Change `registerRoomRoutes()` to accept `registry`, then add the exact delete route:
+- [x] **Step 5: HTTP lifecycle admission hardening ekle**
 
-```ts
-app.delete('/v1/rooms/:roomId', async (request, reply) => {
-  const { roomId } = z.object({ roomId: z.string().uuid() }).parse(request.params);
-  const authorization = request.headers.authorization;
-  if (!authorization?.startsWith('Bearer ')) return reply.code(401).send({ code: 'UNAUTHORIZED' });
+Create/join/delete action'ları için bağımsız per-IP ve global token bucket'lar, injected clock ve bounded LRU IP map eklendi. Limit route seviyesinde `429 {code:'RATE_LIMITED'}` döner. Yapı single-process memory kapsamındadır ve dokümante edilmiştir.
 
-  try {
-    const actor = await rooms.authenticate(roomId, authorization.slice('Bearer '.length));
-    if (actor.role !== 'host') return reply.code(403).send({ code: 'HOST_REQUIRED' });
-    await rooms.endRoom(roomId);
-    registry.closeRoom(roomId, serverEvent('room.ended', { reason: 'host-ended' }));
-    return reply.code(204).send();
-  } catch {
-    return reply.code(401).send({ code: 'UNAUTHORIZED' });
-  }
-});
-```
+- [x] **Step 6: Türkçe operatör dokümantasyonu ve örnek env ekle**
 
-Export `serverEvent` from `room-socket.ts`, pass the shared `ConnectionRegistry` into both route registrars, and add health plus controlled cleanup in `buildApp()`:
+`docs/control-plane-development.md`, Milestone 1 sınırını, kurulum/config, HTTP/WebSocket kontratlarını, retention/shutdown/admission davranışını, güvenli geçersiz curl örneklerini, doğrulama komutlarını ve media/client implementasyonunun bulunmadığını açıklar. Root `.env.example` yalnızca güvenli yerel varsayımları içerir.
 
-```ts
-app.get('/health', async () => ({ status: 'ok', protocolVersion: 1 }));
-const sweepTimer = setInterval(() => void store.sweep(Date.now()), 60_000);
-sweepTimer.unref();
-app.addHook('onClose', async () => clearInterval(sweepTimer));
-```
-
-- [ ] **Step 3: Document local operation**
-
-```dotenv
-# .env.example
-HOST=127.0.0.1
-PORT=3000
-PUBLIC_BASE_URL=http://localhost:3000
-```
-
-Create the documentation with this complete content:
-
-````markdown
-# Control Plane Development
-
-Milestone 1 implements room lifecycle, authentication, signaling relay, chat, and authoritative playback events. It does not capture or transport movie/voice media.
-
-## Run locally
-
-```bash
-cp .env.example .env
-npm install
-npm test
-npm run typecheck
-npm run build
-npm run dev:backend
-```
-
-The server listens on `http://127.0.0.1:3000` by default.
-
-## Create and join a room
-
-```bash
-curl -X POST http://127.0.0.1:3000/v1/rooms
-curl -X POST http://127.0.0.1:3000/v1/rooms/join \
-  -H 'content-type: application/json' \
-  -d '{"roomId":"00000000-0000-4000-8000-000000000000","inviteToken":"example-token-not-valid-000000000000000000000"}'
-```
-
-The values above are intentionally invalid examples. Never commit or paste a real host, viewer, or invite token into documentation or logs.
-````
-
-- [ ] **Step 4: Run the full quality gate**
+- [x] **Step 7: Final gate'leri çalıştır ve milestone commit'ini oluştur**
 
 ```bash
 npm test
 npm run typecheck
 npm run build
+npm test -w @watch-together/backend
+npm test -w @watch-together/protocol
 git diff --check
-```
-
-Expected: all workspace tests PASS, both TypeScript projects compile, and Git reports no whitespace errors.
-
-- [ ] **Step 5: Commit the completed vertical slice**
-
-```bash
-git add apps/backend .env.example docs/control-plane-development.md
-git commit -m "docs: finish control plane milestone"
 git status --short --branch
 ```
 
-Expected: branch is clean.
+Final scope/security/lifecycle incelemesinden sonra exact commit:
 
-## Final acceptance checklist
-
-- [ ] Invite token is 256-bit random, stored only as SHA-256, and consumed once.
-- [ ] Invite URL uses a fragment; normal HTTP access logs never receive the token.
-- [ ] WebSocket token is sent only in the first WSS message, never in URL/query.
-- [ ] Room accepts exactly one host and one viewer role.
-- [ ] Invalid, stale, duplicate, and wrong-role messages produce typed protocol errors.
-- [ ] Signaling relays only to the other role in the same room.
-- [ ] Chat is capped at 100 messages and removed after room retention expiry.
-- [ ] Viewer command is forwarded to host; only host can publish authoritative playback state.
-- [ ] Every wire message validates against protocol v1 Zod schemas.
-- [ ] `npm test`, `npm run typecheck`, `npm run build`, and `git diff --check` pass.
+```bash
+git commit -m "docs: finish control plane milestone"
+```

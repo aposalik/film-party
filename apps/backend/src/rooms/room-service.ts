@@ -95,6 +95,12 @@ export class RoomService {
     return { roomId, viewerToken: viewerToken.plaintext, actorId: viewerActorId };
   }
 
+  async endRoom(roomId: string): Promise<{ endedAtMs: number }> {
+    const result = await this.store.endRoom(roomId, this.now().getTime());
+    if (result.status === 'not-found') throw new RoomDomainError('ROOM_NOT_FOUND');
+    return { endedAtMs: result.endedAtMs };
+  }
+
   async authenticate(roomId: string, plaintextToken: string): Promise<AuthenticatedActor> {
     const room = await this.requireRoom(roomId);
     if (this.tokens.matches(plaintextToken, room.hostTokenHash)) {

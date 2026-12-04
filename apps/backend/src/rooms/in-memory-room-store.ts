@@ -6,6 +6,7 @@ import type {
   ApplyHostStateResult,
   ConsumeInviteInput,
   ConsumeInviteResult,
+  EndRoomResult,
   RoomStore,
 } from './room-store.js';
 import { MAX_CHAT_RECORDS, MAX_SEEN_COMMAND_IDS } from './room-store.js';
@@ -50,6 +51,18 @@ export class InMemoryRoomStore implements RoomStore {
 
   async delete(roomId: string): Promise<boolean> {
     return this.#rooms.delete(roomId);
+  }
+
+  async endRoom(roomId: string, endedAtMs: number): Promise<EndRoomResult> {
+    // Active check and end marker are one synchronous store operation. A Redis
+    // implementation must preserve this winner with a transaction, Lua, or CAS.
+    const stored = this.#rooms.get(roomId);
+    if (!stored || stored.endedAtMs !== null) return { status: 'not-found' };
+
+    const ended = cloneRecord(stored);
+    ended.endedAtMs = endedAtMs;
+    this.#rooms.set(roomId, ended);
+    return { status: 'ended', endedAtMs };
   }
 
   async consumeInvite(input: ConsumeInviteInput): Promise<ConsumeInviteResult> {

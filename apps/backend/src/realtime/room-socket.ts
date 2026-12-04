@@ -37,7 +37,7 @@ interface RoomSocketParams {
   roomId: string;
 }
 
-function serverEvent(input: ServerMessageInput, now: () => Date): ServerMessage {
+export function serverEvent(input: ServerMessageInput, now: () => Date): ServerMessage {
   return ServerMessageSchema.parse({
     protocolVersion: 1,
     eventId: randomUUID(),
