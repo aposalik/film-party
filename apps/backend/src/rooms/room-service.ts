@@ -107,28 +107,24 @@ export class RoomService {
     roomId: string,
     command: PlaybackCommand,
   ): Promise<ViewerCommandResult> {
-    const room = await this.requireRoom(roomId);
-    if (room.seenCommandIds.has(command.commandId)) {
-      return { accepted: false, reason: 'DUPLICATE', state: room.latestPlayback };
+    const result = await this.store.acceptViewerCommand(roomId, command);
+    if (result.status === 'not-found') throw new RoomDomainError('ROOM_NOT_FOUND');
+    if (result.status === 'duplicate') {
+      return { accepted: false, reason: 'DUPLICATE', state: result.state };
     }
-    if (command.baseRevision !== room.latestPlayback.revision) {
-      return { accepted: false, reason: 'STALE_REVISION', state: room.latestPlayback };
+    if (result.status === 'stale') {
+      return { accepted: false, reason: 'STALE_REVISION', state: result.state };
     }
-
-    room.seenCommandIds.add(command.commandId);
-    await this.store.save(room);
     return { accepted: true };
   }
 
   async applyHostState(roomId: string, state: PlaybackState): Promise<PlaybackState> {
-    const room = await this.requireRoom(roomId);
-    if (state.revision !== room.latestPlayback.revision + 1) {
+    const result = await this.store.applyHostState(roomId, state);
+    if (result.status === 'not-found') throw new RoomDomainError('ROOM_NOT_FOUND');
+    if (result.status === 'invalid-revision') {
       throw new RoomDomainError('INVALID_REVISION');
     }
-
-    room.latestPlayback = { ...state };
-    await this.store.save(room);
-    return state;
+    return result.state;
   }
 
   async requireRoom(roomId: string): Promise<RoomRecord> {

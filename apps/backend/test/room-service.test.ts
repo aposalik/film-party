@@ -31,24 +31,24 @@ async function expectDomainError(
   try {
     await operation;
   } catch (error) {
-    expect(error).toBeInstanceOf(RoomDomainError);
-    const domainError = error as RoomDomainError;
-    expect(domainError.code).toBe(code);
-    expect(domainError.message.length).toBeGreaterThan(0);
-    expect(domainError.message.length).toBeLessThanOrEqual(120);
-    return domainError;
+    if (!(error instanceof RoomDomainError)) throw error;
+    expect(error.code).toBe(code);
+    expect(error.message.length).toBeGreaterThan(0);
+    expect(error.message.length).toBeLessThanOrEqual(120);
+    return error;
   }
 
   throw new Error(`Expected RoomDomainError with code ${code}`);
 }
 
-function command(overrides: Partial<PlaybackCommand> = {}): PlaybackCommand {
+function playCommand(
+  options: { commandId?: string; baseRevision?: number } = {},
+): PlaybackCommand {
   return {
-    commandId: crypto.randomUUID(),
-    baseRevision: 0,
+    commandId: options.commandId ?? crypto.randomUUID(),
+    baseRevision: options.baseRevision ?? 0,
     action: 'play',
-    ...overrides,
-  } as PlaybackCommand;
+  } satisfies PlaybackCommand;
 }
 
 function nextState(current: PlaybackState, revision = current.revision + 1): PlaybackState {
@@ -199,7 +199,7 @@ describe('RoomService', () => {
   it('returns typed duplicate and stale command rejections while accepting a valid command', async () => {
     const { service } = setup();
     const created = await service.createRoom('https://watch.example');
-    const valid = command();
+    const valid = playCommand();
 
     const accepted = await service.acceptViewerCommand(created.roomId, valid);
     expect(accepted).toEqual({ accepted: true });
@@ -215,13 +215,52 @@ describe('RoomService', () => {
 
     const stale = await service.acceptViewerCommand(
       created.roomId,
-      command({ baseRevision: 99 }),
+      playCommand({ baseRevision: 99 }),
     );
     expect(stale).toMatchObject({
       accepted: false,
       reason: 'STALE_REVISION',
       state: { revision: 0 },
     });
+  });
+
+  it('atomically accepts one concurrent copy of the same viewer command', async () => {
+    const { service } = setup();
+    const created = await service.createRoom('https://watch.example');
+    const duplicate = playCommand();
+
+    const results = await Promise.all([
+      service.acceptViewerCommand(created.roomId, duplicate),
+      service.acceptViewerCommand(created.roomId, duplicate),
+    ]);
+
+    expect(results.filter((result) => result.accepted)).toHaveLength(1);
+    expect(results.filter((result) => !result.accepted)).toEqual([
+      expect.objectContaining({ accepted: false, reason: 'DUPLICATE' }),
+    ]);
+    expect((await service.requireRoom(created.roomId)).seenCommandIds).toEqual(
+      new Set([duplicate.commandId]),
+    );
+  });
+
+  it('retains only the newest one thousand accepted command IDs', async () => {
+    const { service } = setup();
+    const created = await service.createRoom('https://watch.example');
+    const commandIds = Array.from({ length: 1_001 }, () => crypto.randomUUID());
+
+    for (const commandId of commandIds) {
+      await expect(
+        service.acceptViewerCommand(created.roomId, playCommand({ commandId })),
+      ).resolves.toEqual({ accepted: true });
+    }
+
+    const oldestCommandId = commandIds[0];
+    const newestCommandId = commandIds.at(-1);
+    if (!oldestCommandId || !newestCommandId) throw new Error('command IDs missing in test setup');
+    const seen = (await service.requireRoom(created.roomId)).seenCommandIds;
+    expect(seen).toHaveLength(1_000);
+    expect(seen.has(oldestCommandId)).toBe(false);
+    expect(seen.has(newestCommandId)).toBe(true);
   });
 
   it('accepts only the next host state revision', async () => {
@@ -235,6 +274,33 @@ describe('RoomService', () => {
     await expectDomainError(
       service.applyHostState(created.roomId, nextState(accepted, accepted.revision + 2)),
       'INVALID_REVISION',
+    );
+  });
+
+  it('atomically applies one of two concurrent host states for the same next revision', async () => {
+    const { service } = setup();
+    const created = await service.createRoom('https://watch.example');
+    const current = (await service.requireRoom(created.roomId)).latestPlayback;
+    const playing = nextState(current);
+    const paused = { ...nextState(current), status: 'paused' } satisfies PlaybackState;
+
+    const results = await Promise.allSettled([
+      service.applyHostState(created.roomId, playing),
+      service.applyHostState(created.roomId, paused),
+    ]);
+
+    const fulfilled = results.filter(
+      (result): result is PromiseFulfilledResult<PlaybackState> => result.status === 'fulfilled',
+    );
+    const rejected = results.filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toBeInstanceOf(RoomDomainError);
+    expect(rejected[0]?.reason).toMatchObject({ code: 'INVALID_REVISION' });
+    expect((await service.requireRoom(created.roomId)).latestPlayback).toEqual(
+      fulfilled[0]?.value,
     );
   });
 
@@ -252,6 +318,14 @@ describe('RoomService', () => {
 
     await expectDomainError(service.requireRoom(created.roomId), 'ROOM_NOT_FOUND');
     await expectDomainError(service.authenticate(created.roomId, created.hostToken), 'ROOM_NOT_FOUND');
+    await expectDomainError(
+      service.acceptViewerCommand(created.roomId, playCommand()),
+      'ROOM_NOT_FOUND',
+    );
+    await expectDomainError(
+      service.applyHostState(created.roomId, nextState(record.latestPlayback)),
+      'ROOM_NOT_FOUND',
+    );
   });
 });
 

@@ -1,10 +1,13 @@
 import { timingSafeEqual } from 'node:crypto';
 import type {
+  AcceptViewerCommandResult,
+  ApplyHostStateResult,
   ConsumeInviteInput,
   ConsumeInviteResult,
   RoomStore,
 } from './room-store.js';
-import type { RoomRecord } from './room-types.js';
+import { MAX_SEEN_COMMAND_IDS } from './room-store.js';
+import type { PlaybackCommand, PlaybackState, RoomRecord } from './room-types.js';
 
 const SHA_256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const ENDED_ROOM_RETENTION_MS = 15 * 60_000;
@@ -69,6 +72,49 @@ export class InMemoryRoomStore implements RoomStore {
     };
     this.#rooms.set(input.roomId, consumed);
     return { status: 'consumed', record: cloneRecord(consumed) };
+  }
+
+  async acceptViewerCommand(
+    roomId: string,
+    command: PlaybackCommand,
+  ): Promise<AcceptViewerCommandResult> {
+    // Keep the complete read/check/write sequence synchronous. Redis stores must
+    // preserve this contract with a transaction, Lua script, or equivalent CAS.
+    const stored = this.#rooms.get(roomId);
+    if (!stored || stored.endedAtMs !== null) return { status: 'not-found' };
+    if (stored.seenCommandIds.has(command.commandId)) {
+      return { status: 'duplicate', state: { ...stored.latestPlayback } };
+    }
+    if (command.baseRevision !== stored.latestPlayback.revision) {
+      return { status: 'stale', state: { ...stored.latestPlayback } };
+    }
+
+    const updated = cloneRecord(stored);
+    updated.seenCommandIds.add(command.commandId);
+    // Idempotency is guaranteed within this newest-first retention window.
+    if (updated.seenCommandIds.size > MAX_SEEN_COMMAND_IDS) {
+      const oldest = updated.seenCommandIds.values().next();
+      if (!oldest.done) updated.seenCommandIds.delete(oldest.value);
+    }
+    this.#rooms.set(roomId, updated);
+    return { status: 'accepted' };
+  }
+
+  async applyHostState(
+    roomId: string,
+    state: PlaybackState,
+  ): Promise<ApplyHostStateResult> {
+    // Revision validation and persistence are one synchronous store operation.
+    const stored = this.#rooms.get(roomId);
+    if (!stored || stored.endedAtMs !== null) return { status: 'not-found' };
+    if (state.revision !== stored.latestPlayback.revision + 1) {
+      return { status: 'invalid-revision' };
+    }
+
+    const updated = cloneRecord(stored);
+    updated.latestPlayback = { ...state };
+    this.#rooms.set(roomId, updated);
+    return { status: 'applied', state: { ...state } };
   }
 
   async sweep(nowMs: number): Promise<number> {

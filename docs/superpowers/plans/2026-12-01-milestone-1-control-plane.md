@@ -418,7 +418,7 @@ Expected: all protocol regression/boundary tests PASS; TypeScript exits `0`.
 
 - [x] **Step 1: Write failing security and room-service tests**
 
-Cover token entropy/hash/matching, including malformed expected hashes returning `false` rather than throwing. Assert creation, hash-only persistence, invite expiry and invalid/replay outcomes, authentication, command idempotency, strict host revisions, active-room requirements, and each sweep rule. Domain failures must be asserted through `RoomDomainError.code`, never by parsing generic error messages.
+Cover token entropy/hash/matching, including malformed expected hashes returning `false` rather than throwing. Assert creation, hash-only persistence, invite expiry and invalid/replay outcomes, authentication, command idempotency, strict host revisions, active-room requirements, and each sweep rule. Domain failures must be asserted through `RoomDomainError.code`, never by parsing generic error messages. Use explicitly typed, action-specific command builders with `satisfies PlaybackCommand`; do not construct protocol unions through `Partial<PlaybackCommand>`, `any`, or broad casts.
 
 The one-time invite test must include actual contention:
 
@@ -432,6 +432,30 @@ expect(results.filter((result) => result.status === 'rejected')).toMatchObject([
   { reason: { code: 'INVITE_CONSUMED' } },
 ]);
 ```
+
+Add store-contention tests for both mutable playback paths:
+
+```ts
+const commandResults = await Promise.all([
+  service.acceptViewerCommand(created.roomId, sameCommand),
+  service.acceptViewerCommand(created.roomId, sameCommand),
+]);
+expect(commandResults.filter((result) => result.accepted)).toHaveLength(1);
+expect(commandResults.filter((result) => !result.accepted)).toMatchObject([
+  { reason: 'DUPLICATE' },
+]);
+
+const stateResults = await Promise.allSettled([
+  service.applyHostState(created.roomId, playingAtRevisionOne),
+  service.applyHostState(created.roomId, pausedAtRevisionOne),
+]);
+expect(stateResults.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+expect(stateResults.filter((result) => result.status === 'rejected')).toMatchObject([
+  { reason: { code: 'INVALID_REVISION' } },
+]);
+```
+
+Also accept 1,001 unique valid command IDs and assert that the insertion-ordered set retains exactly the newest 1,000: the oldest is absent and the newest remains.
 
 - [x] **Step 2: Run the focused test and verify the expected failure**
 
@@ -470,7 +494,7 @@ export class RoomDomainError extends Error {
 
 `RoomRecord` stores `hostTokenHash`, nullable `viewerTokenHash`, and nullable `inviteTokenHash` only. It must never store plaintext host, viewer, or invite credentials. The record also owns actor IDs, invite/reconnect expiry timestamps, authoritative `latestPlayback`, `seenCommandIds`, creation time, and nullable end time.
 
-- [x] **Step 4: Add an atomic invite-consumption store port**
+- [x] **Step 4: Add atomic room-mutation store ports**
 
 ```ts
 // apps/backend/src/rooms/room-store.ts
@@ -489,18 +513,33 @@ export type ConsumeInviteResult =
   | { status: 'expired' }
   | { status: 'invalid' };
 
+export const MAX_SEEN_COMMAND_IDS = 1_000;
+
+export type AcceptViewerCommandResult =
+  | { status: 'accepted' }
+  | { status: 'not-found' }
+  | { status: 'duplicate'; state: PlaybackState }
+  | { status: 'stale'; state: PlaybackState };
+
+export type ApplyHostStateResult =
+  | { status: 'applied'; state: PlaybackState }
+  | { status: 'not-found' }
+  | { status: 'invalid-revision' };
+
 export interface RoomStore {
   get(roomId: string): Promise<RoomRecord | undefined>;
   save(room: RoomRecord): Promise<void>;
   delete(roomId: string): Promise<boolean>;
   consumeInvite(input: ConsumeInviteInput): Promise<ConsumeInviteResult>;
+  acceptViewerCommand(roomId: string, command: PlaybackCommand): Promise<AcceptViewerCommandResult>;
+  applyHostState(roomId: string, state: PlaybackState): Promise<ApplyHostStateResult>;
   sweep(nowMs: number): Promise<number>;
 }
 ```
 
-`RoomService.joinRoom` must generate the viewer identity and hashed credential, then call `consumeInvite` once. It must not implement join as get/check/save. A future Redis store can preserve the same contract with a transaction or Lua script.
+`RoomService` must delegate invite consumption, viewer-command acceptance, and host-state revision application to these store operations. None may be implemented as service-level get/check/save. A future Redis store must preserve each contract with a transaction, Lua script, or compare-and-set operation.
 
-`InMemoryRoomStore.consumeInvite` performs lookup, ended-room handling, consumed/expired/invalid checks, and mutation synchronously before any `await` boundary. It compares validated fixed-length SHA-256 hashes with `timingSafeEqual`, stores no plaintext token, and guarantees exactly one winner under concurrent joins.
+Each `InMemoryRoomStore` atomic operation performs lookup, ended-room handling, validation, and mutation synchronously before any `await` boundary. Invite consumption compares validated fixed-length SHA-256 hashes with `timingSafeEqual` and stores no plaintext token. Viewer-command acceptance checks duplicate and base revision, inserts the command ID, evicts the oldest ID above `MAX_SEEN_COMMAND_IDS`, and persists in the same synchronous turn. Host-state application checks exactly `current + 1` and writes the cloned state in the same turn.
 
 - [x] **Step 5: Implement room service and lifecycle rules**
 
@@ -508,8 +547,8 @@ export interface RoomStore {
 - Return the invite only in `${base}/join/${roomId}#token=${invite}` plus its ISO expiry; persist hashes only.
 - Map `ConsumeInviteResult` variants to stable typed domain error codes.
 - Authenticate to `{ actorId, role }`; missing/ended rooms use `ROOM_NOT_FOUND`, bad credentials use `UNAUTHORIZED`.
-- Keep duplicate/stale viewer commands as a returned discriminated union with `DUPLICATE` or `STALE_REVISION` and current state. Accepted commands remember their ID.
-- Accept host state only at exactly `current.revision + 1`; otherwise throw `RoomDomainError('INVALID_REVISION')`.
+- Keep duplicate/stale viewer commands as a returned discriminated union with `DUPLICATE` or `STALE_REVISION` and current state. Atomic accepted commands remember their ID, keeping only the newest 1,000 IDs. Idempotency is guaranteed within that retained window.
+- Atomically accept host state only at exactly `current.revision + 1`; otherwise throw `RoomDomainError('INVALID_REVISION')`.
 - Sweep unused expired invites, reconnect-expired active rooms, and ended rooms after fifteen minutes while retaining unexpired active records.
 
 - [x] **Step 6: Verify and commit**
@@ -527,7 +566,7 @@ git add apps/backend/src apps/backend/test/room-service.test.ts docs/superpowers
 git commit -m "feat(backend): add secure room lifecycle"
 ```
 
-Expected: focused and regression tests pass, test-aware typecheck proves union narrowing, backend build succeeds without introducing a server entrypoint, concurrent invite consumption has one winner, and persisted room records contain no returned plaintext credentials.
+Expected: focused and regression tests pass, test-aware typecheck proves union narrowing, backend build succeeds without introducing a server entrypoint, each concurrent invite/command/state mutation has exactly one winner, command-ID retention is capped at the newest 1,000, and persisted room records contain no returned plaintext credentials.
 
 ## Task 4: Expose room lifecycle over HTTP
 
@@ -1006,7 +1045,7 @@ if (message.type === 'playback.state') {
 
 The explicit `switch` preserves the discriminated-union payload types; do not replace it with `any` or a type assertion.
 
-- [ ] **Step 4: Add chat replay limit and command-set bound**
+- [ ] **Step 4: Add chat replay limit**
 
 Add the bounded chat record and initialize `chat: []` in `createRoom()`:
 
@@ -1043,30 +1082,15 @@ async appendChat(roomId: string, from: ActorRole, text: string) {
 }
 ```
 
-After adding a new command ID in `acceptViewerCommand()`, bound the insertion-ordered set:
-
-```ts
-room.seenCommandIds.add(command.commandId);
-if (room.seenCommandIds.size > 1_000) {
-  room.seenCommandIds = new Set([...room.seenCommandIds].slice(-500));
-}
-```
-
-Add `import { randomUUID } from 'node:crypto';` to the room-service test, then add focused assertions:
+Add focused assertions:
 
 ```ts
 for (let index = 0; index < 101; index += 1) {
   await service.appendChat(created.roomId, 'host', `message-${index}`);
 }
-for (let index = 0; index < 1_001; index += 1) {
-  await service.acceptViewerCommand(created.roomId, {
-    commandId: randomUUID(), baseRevision: 0, action: 'pause',
-  });
-}
 const room = await service.requireRoom(created.roomId);
 expect(room.chat).toHaveLength(100);
 expect(room.chat[0]?.text).toBe('message-1');
-expect(room.seenCommandIds.size).toBe(500);
 ```
 
 - [ ] **Step 5: Run the complete backend suite and commit**
