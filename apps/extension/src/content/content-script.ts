@@ -1,9 +1,26 @@
-import type {
-  ContentMessage,
-  PlaybackObservation,
-  PlaybackStateFromContentMessage,
-  PlayerAvailabilityMessage,
-} from '../types.js';
+// chrome.scripting.executeScript loads this file as a classic script, so it
+// must stay dependency-free and must not emit ESM import/export syntax.
+type ContentPlaybackCommand = {
+  type: 'PLAYBACK_COMMAND';
+  command: {
+    action: 'play' | 'pause' | 'seek';
+    targetPositionMs: number;
+  };
+};
+type ContentPlaybackObservation = {
+  status: 'playing' | 'paused' | 'seeking' | 'ended';
+  positionMs: number;
+  durationMs: number | null;
+  sourceKind: 'chrome-tab';
+};
+type ContentPlaybackStateMessage = {
+  type: 'PLAYBACK_STATE_FROM_CONTENT';
+  state: ContentPlaybackObservation;
+};
+type ContentPlayerAvailabilityMessage = {
+  type: 'PLAYER_AVAILABILITY';
+  available: boolean;
+};
 
 const ATTACHED_FLAG = 'watchTogetherPlayerAdapter';
 
@@ -22,7 +39,7 @@ function installPlayerAdapter(): void {
 
   const reportState = (): void => {
     if (!video) return;
-    const state: PlaybackObservation = {
+    const state: ContentPlaybackObservation = {
       status: video.ended
         ? 'ended'
         : video.seeking
@@ -37,7 +54,7 @@ function installPlayerAdapter(): void {
           : null,
       sourceKind: 'chrome-tab',
     };
-    chrome.runtime.sendMessage({ type: 'PLAYBACK_STATE_FROM_CONTENT', state } satisfies PlaybackStateFromContentMessage).catch(
+    chrome.runtime.sendMessage({ type: 'PLAYBACK_STATE_FROM_CONTENT', state } satisfies ContentPlaybackStateMessage).catch(
       () => undefined,
     );
   };
@@ -75,7 +92,7 @@ function installPlayerAdapter(): void {
 
   chrome.runtime.onMessage.addListener((message: unknown) => {
     if (!message || typeof message !== 'object') return;
-    const typed = message as ContentMessage;
+    const typed = message as ContentPlaybackCommand;
     if (typed.type !== 'PLAYBACK_COMMAND') return;
     scan();
     if (!video) {
@@ -111,7 +128,7 @@ function findPrimaryVideo(): HTMLVideoElement | null {
 }
 
 function notifyAvailability(available: boolean): void {
-  chrome.runtime.sendMessage({ type: 'PLAYER_AVAILABILITY', available } satisfies PlayerAvailabilityMessage).catch(
+  chrome.runtime.sendMessage({ type: 'PLAYER_AVAILABILITY', available } satisfies ContentPlayerAvailabilityMessage).catch(
     () => undefined,
   );
 }

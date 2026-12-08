@@ -11,5 +11,6 @@ build/
 .swiftpm/
 DerivedData/
 coverage/
+_progress/
 *.tsbuildinfo
 npm-debug.log*
