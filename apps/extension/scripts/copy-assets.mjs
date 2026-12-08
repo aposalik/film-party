@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,6 +9,12 @@ const dist = join(__dirname, '..', 'dist');
 async function copy(from, to) {
   await mkdir(dirname(to), { recursive: true });
   await copyFile(from, to);
+}
+
+// chrome.scripting.executeScript evaluates injected files as classic scripts.
+const contentScript = await readFile(join(dist, 'content', 'content-script.js'), 'utf8');
+if (/^\s*(?:import|export)\b/m.test(contentScript)) {
+  throw new Error('content-script.js must not contain ESM import/export syntax');
 }
 
 // Copy manifest

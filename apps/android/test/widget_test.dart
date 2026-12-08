@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watch_together/app.dart';
 import 'package:watch_together/src/controller/watch_controller.dart';
 import 'package:watch_together/src/ui/join_screen.dart';
 import 'package:watch_together/src/ui/watch_screen.dart';
@@ -31,6 +32,13 @@ void main() {
     await tester.pump();
     expect(find.widgetWithText(TextField, 'Backend adresi'), findsOneWidget);
     expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('inviteField')))
+          .controller!
+          .text,
+      isNot(contains('token=')),
+    );
+    expect(
       (tester
           .widget<TextField>(find.byKey(const Key('backendField')))
           .controller!
@@ -57,5 +65,44 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
+  });
+
+  testWidgets('player header stays compact on phone widths', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(411, 914));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WatchController();
+    controller.phase = WatchPhase.connecting;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: WatchScreen(controller: controller, renderVideo: false),
+      ),
+    );
+
+    expect(find.byKey(const Key('watchHeaderTitle')), findsNothing);
+    expect(find.textContaining('Peer '), findsOneWidget);
+    expect(find.textContaining('ICE '), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('opening splash animates and transitions to join screen', (
+    tester,
+  ) async {
+    final controller = WatchController();
+    await tester.pumpWidget(WatchTogetherApp(controller: controller));
+
+    expect(find.byKey(const Key('openingSplash')), findsOneWidget);
+    expect(find.text('Watch Together'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('openingSplash')), findsNothing);
+    expect(find.byKey(const Key('inviteField')), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

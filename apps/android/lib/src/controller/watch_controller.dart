@@ -64,6 +64,7 @@ class WatchController extends ChangeNotifier {
         invite.roomId,
         invite.inviteToken,
       );
+      debugPrint('WatchTogether: room join completed');
       _backend = invite.backend;
       _roomId = invite.roomId;
       _viewerToken = joined.viewerToken;
@@ -71,7 +72,8 @@ class WatchController extends ChangeNotifier {
       await _connectSession();
     } on RoomApiException catch (error) {
       _fail(_apiErrorMessage(error));
-    } catch (_) {
+    } catch (error) {
+      debugPrint('WatchTogether: join failed (${error.runtimeType})');
       _fail('Odaya bağlanılamadı. Backend adresini ve ağı kontrol edin.');
     }
   }
@@ -87,7 +89,9 @@ class WatchController extends ChangeNotifier {
     errorMessage = null;
     _notify();
     final turn = await _api.turnCredentials(backend, roomId, token);
+    debugPrint('WatchTogether: TURN lookup completed');
     await viewer.initialize(turn);
+    debugPrint('WatchTogether: WebRTC viewer initialized');
     viewer.onLocalIce = _control.sendIce;
     _connectionSubscription = viewer.connectionStates.listen((value) {
       connectionState = value;
@@ -103,7 +107,9 @@ class WatchController extends ChangeNotifier {
           _fail('Kontrol bağlantısı kesildi. Yeniden deneyin.'),
     );
     await _control.connect(RoomApi.socketUri(backend, roomId), token);
+    debugPrint('WatchTogether: control socket connected');
     await WakelockPlus.enable();
+    debugPrint('WatchTogether: wakelock enabled');
   }
 
   Future<void> retry() async {
