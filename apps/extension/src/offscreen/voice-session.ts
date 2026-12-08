@@ -32,6 +32,8 @@ export class VoiceSession {
   private readonly stoppedTracks = new WeakSet<MediaStreamTrack>();
   private generation = 0;
   private enablePromise: Promise<void> | null = null;
+  private disposePromise: Promise<void> | null = null;
+  private readonly remoteClosePromises = new Set<Promise<void>>();
   private senderQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly dependencies: VoiceSessionDependencies) {}
@@ -100,8 +102,9 @@ export class VoiceSession {
     if (this.disposed) return;
 
     ++this.generation;
+    this.enablePromise = null;
     const stream = this.detachLocalStream();
-    const wasInactive = this.phase === 'off' && stream === null && this.enablePromise === null;
+    const wasInactive = this.phase === 'off' && stream === null;
     this.phase = 'off';
 
     if (!wasInactive) {
@@ -119,18 +122,15 @@ export class VoiceSession {
     this.publishStatus();
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+
     this.disposed = true;
     ++this.generation;
-
     const stream = this.detachLocalStream();
     this.phase = 'off';
-    await this.replaceSenderTrack(null);
-    this.stopStream(stream);
-    this.clearRemoteGraph();
-    this.publishLocalState(VOICE_OFF);
-    this.publishStatus();
+    this.disposePromise = this.finishDispose(stream);
+    return this.disposePromise;
   }
 
   private async acquireAndAttachMicrophone(generation: number): Promise<void> {
@@ -260,6 +260,15 @@ export class VoiceSession {
     return result;
   }
 
+  private async finishDispose(stream: MediaStream | null): Promise<void> {
+    await this.replaceSenderTrack(null);
+    this.stopStream(stream);
+    this.clearRemoteGraph();
+    await Promise.all(this.remoteClosePromises);
+    this.publishLocalState(VOICE_OFF);
+    this.publishStatus();
+  }
+
   private clearRemoteGraph(): void {
     const graph = this.remoteGraph;
     this.remoteGraph = null;
@@ -274,7 +283,11 @@ export class VoiceSession {
     } catch {
       // A partially connected graph is safe to discard.
     }
-    void graph.context.close().catch(() => undefined);
+    const closePromise = Promise.resolve()
+      .then(() => graph.context.close())
+      .catch(() => undefined);
+    this.remoteClosePromises.add(closePromise);
+    void closePromise.then(() => this.remoteClosePromises.delete(closePromise));
   }
 
   private updateEffectiveRemoteGain(): void {

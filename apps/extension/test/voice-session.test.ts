@@ -39,7 +39,7 @@ class FakeStream {
   }
 }
 
-function audioContextFake() {
+function audioContextFake(close: () => Promise<void> = async () => undefined) {
   const source = { connect: vi.fn(), disconnect: vi.fn() };
   const gain = {
     gain: { value: 1 },
@@ -50,7 +50,7 @@ function audioContextFake() {
     destination: {},
     createMediaStreamSource: vi.fn(() => source),
     createGain: vi.fn(() => gain),
-    close: vi.fn(async () => undefined),
+    close: vi.fn(close),
   };
   return { context, source, gain };
 }
@@ -68,6 +68,7 @@ function deferred<T>() {
 function setup(options?: {
   getUserMedia?: VoiceSessionDependencies['getUserMedia'];
   replaceTrack?: (track: MediaStreamTrack | null) => Promise<void>;
+  closeContext?: () => Promise<void>;
 }) {
   const microphone = new FakeTrack('audio');
   const stream = new FakeStream([microphone]);
@@ -82,7 +83,7 @@ function setup(options?: {
     hostSender: { replaceTrack } as unknown as RTCRtpSender,
     getUserMedia,
     createAudioContext: () => {
-      const fake = audioContextFake();
+      const fake = audioContextFake(options?.closeContext);
       contexts.push(fake);
       return fake.context as unknown as AudioContext;
     },
@@ -313,6 +314,38 @@ describe('VoiceSession', () => {
     expect(statuses.at(-1)?.localPhase).toBe('off');
   });
 
+  it('cancels a pending enable so a subsequent enable owns the new request', async () => {
+    const firstRequest = deferred<MediaStream>();
+    const secondRequest = deferred<MediaStream>();
+    const firstTrack = new FakeTrack('audio');
+    const secondTrack = new FakeTrack('audio');
+    const firstStream = new FakeStream([firstTrack]);
+    const secondStream = new FakeStream([secondTrack]);
+    const getUserMedia = vi
+      .fn()
+      .mockReturnValueOnce(firstRequest.promise)
+      .mockReturnValueOnce(secondRequest.promise);
+    const { voice, replaceTrack, states } = setup({ getUserMedia });
+
+    const firstEnable = voice.enableHostMicrophone();
+    await voice.disableHostMicrophone();
+    const secondEnable = voice.enableHostMicrophone();
+
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+
+    firstRequest.resolve(firstStream as unknown as MediaStream);
+    await firstEnable;
+    expect(firstTrack.stop).toHaveBeenCalledOnce();
+    expect(replaceTrack).not.toHaveBeenCalledWith(firstTrack);
+    expect(states).not.toContainEqual({ enabled: true, muted: false });
+
+    secondRequest.resolve(secondStream as unknown as MediaStream);
+    await secondEnable;
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(secondTrack);
+    expect(states.at(-1)).toEqual({ enabled: true, muted: false });
+  });
+
   it('stops a late microphone stream after dispose and never publishes live', async () => {
     const request = deferred<MediaStream>();
     const getUserMedia = vi.fn(() => request.promise);
@@ -325,6 +358,64 @@ describe('VoiceSession', () => {
 
     expect(microphone.stop).toHaveBeenCalledOnce();
     expect(states).not.toContainEqual({ enabled: true, muted: false });
+  });
+
+  it('coordinates concurrent dispose calls until sender, graph, and callbacks finish', async () => {
+    const senderClear = deferred<void>();
+    const contextClose = deferred<void>();
+    const replaceTrack = vi.fn(async (track: MediaStreamTrack | null) => {
+      if (track === null) await senderClear.promise;
+    });
+    const { voice, contexts, states, statuses } = setup({
+      replaceTrack,
+      closeContext: () => contextClose.promise,
+    });
+    await voice.enableHostMicrophone();
+    const remote = new FakeTrack('audio');
+    voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+
+    let firstSettled = false;
+    let secondSettled = false;
+    const firstDispose = voice.dispose().then(() => {
+      firstSettled = true;
+    });
+    const secondDispose = voice.dispose().then(() => {
+      secondSettled = true;
+    });
+
+    await flush();
+    expect(firstSettled).toBe(false);
+    expect(secondSettled).toBe(false);
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(contexts[0]!.context.close).not.toHaveBeenCalled();
+
+    senderClear.resolve();
+    await flush();
+    expect(firstSettled).toBe(false);
+    expect(secondSettled).toBe(false);
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+
+    contextClose.resolve();
+    await Promise.all([firstDispose, secondDispose]);
+    expect(firstSettled).toBe(true);
+    expect(secondSettled).toBe(true);
+
+    const stateCount = states.length;
+    const statusCount = statuses.length;
+    voice.setRemoteVolume(0.2);
+    voice.applyRemoteState({ enabled: true, muted: false });
+    voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+    await voice.enableHostMicrophone();
+    await voice.disableHostMicrophone();
+    await voice.dispose();
+    expect(states).toHaveLength(stateCount);
+    expect(statuses).toHaveLength(statusCount);
   });
 
   it('recovers safely when enabling replaceTrack fails', async () => {
