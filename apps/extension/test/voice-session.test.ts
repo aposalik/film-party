@@ -5,6 +5,7 @@ import type { VoiceStatusMessage } from '../src/types.js';
 class FakeTrack {
   readonly kind: 'audio' | 'video';
   enabled = true;
+  readyState: MediaStreamTrackState = 'live';
   readonly stop = vi.fn();
   private readonly listeners = new Map<string, Set<() => void>>();
 
@@ -23,6 +24,7 @@ class FakeTrack {
   }
 
   end(): void {
+    this.readyState = 'ended';
     for (const listener of this.listeners.get('ended') ?? []) listener();
   }
 }
@@ -103,6 +105,37 @@ describe('VoiceSession', () => {
 
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(voice.localPhase).toBe('off');
+  });
+
+  it('handles a microphone ending while sender attachment is pending', async () => {
+    const attachment = deferred<void>();
+    const microphone = new FakeTrack('audio');
+    const microphoneTrack = microphone as unknown as MediaStreamTrack;
+    const stream = new FakeStream([microphone]);
+    const replaceTrack = vi.fn(async (track: MediaStreamTrack | null) => {
+      if (track === microphoneTrack) await attachment.promise;
+    });
+    const getUserMedia = vi.fn(async () => stream as unknown as MediaStream);
+    const { voice, states, statuses } = setup({ getUserMedia, replaceTrack });
+
+    const enabling = voice.enableHostMicrophone();
+    await flush();
+    expect(replaceTrack).toHaveBeenCalledWith(microphone);
+
+    microphone.end();
+    attachment.resolve();
+    await enabling;
+    await flush();
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(voice.localPhase).toBe('unavailable');
+    expect(states).not.toContainEqual({ enabled: true, muted: false });
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)).toMatchObject({
+      localPhase: 'unavailable',
+      error: 'Microphone became unavailable',
+    });
   });
 
   it('enables with audio processing constraints and keeps only the first audio track', async () => {

@@ -169,7 +169,9 @@ export class VoiceSession {
       return;
     }
 
+    let endedDuringAttach = track.readyState === 'ended';
     const ended = () => {
+      if (this.localTrack !== track) endedDuringAttach = true;
       void this.handleLocalTrackEnded(track);
     };
     track.addEventListener('ended', ended);
@@ -197,6 +199,16 @@ export class VoiceSession {
         this.publishLocalState(VOICE_OFF);
         this.publishStatus(MICROPHONE_UNAVAILABLE);
       }
+      return;
+    }
+
+    if (endedDuringAttach || track.readyState === 'ended') {
+      track.removeEventListener('ended', ended);
+      await this.replaceSenderTrack(null);
+      this.stopStream(stream);
+      this.phase = 'unavailable';
+      this.publishLocalState(VOICE_OFF);
+      this.publishStatus(MICROPHONE_UNAVAILABLE);
       return;
     }
 
