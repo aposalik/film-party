@@ -337,6 +337,24 @@ export const roomSocketRoutes: FastifyPluginAsync<RoomSocketOptions> = async (ap
             return;
           }
 
+          case 'voice.state': {
+            const peer = options.registry.get(roomId, oppositeRole(actor.role));
+            const sent =
+              peer?.readyState === WebSocket.OPEN &&
+              options.registry.send(
+                peer,
+                serverEvent(
+                  {
+                    type: 'voice.state',
+                    payload: { ...parsed.data.payload, from: actor.role },
+                  },
+                  options.now,
+                ),
+              );
+            if (!sent) sendProtocolError('PEER_UNAVAILABLE');
+            return;
+          }
+
           case 'chat.send': {
             try {
               const message = await options.roomService.appendChat(
