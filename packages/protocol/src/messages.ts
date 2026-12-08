@@ -21,6 +21,30 @@ export const ChatTextSchema = z
   .transform((text) => text.trim())
   .pipe(z.string().min(1).max(1_000));
 
+const voiceStateShape = {
+  enabled: z.boolean(),
+  muted: z.boolean(),
+};
+
+const enforceEnabledMutedInvariant = (
+  state: { enabled: boolean; muted: boolean },
+  context: z.RefinementCtx,
+) => {
+  if (!state.enabled && state.muted) {
+    context.addIssue({
+      code: 'custom',
+      path: ['muted'],
+      message: 'Disabled voice cannot be muted',
+    });
+  }
+};
+
+export const VoiceStateSchema = z
+  .object(voiceStateShape)
+  .strict()
+  .superRefine(enforceEnabledMutedInvariant);
+export type VoiceState = z.infer<typeof VoiceStateSchema>;
+
 const IceCandidateSchema = z
   .object({
     candidate: z.string().min(1).max(16_384),
@@ -77,6 +101,13 @@ const clientMessages = [
       ...envelopeShape,
       type: z.literal('playback.state'),
       payload: PlaybackStateSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...envelopeShape,
+      type: z.literal('voice.state'),
+      payload: VoiceStateSchema,
     })
     .strict(),
   z
@@ -139,6 +170,16 @@ const serverMessages = [
       ...envelopeShape,
       type: z.literal('playback.state'),
       payload: PlaybackStateSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...envelopeShape,
+      type: z.literal('voice.state'),
+      payload: z
+        .object({ from: ActorRoleSchema, ...voiceStateShape })
+        .strict()
+        .superRefine(enforceEnabledMutedInvariant),
     })
     .strict(),
   z
