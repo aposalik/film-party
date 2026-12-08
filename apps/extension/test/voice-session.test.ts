@@ -1,0 +1,382 @@
+import { describe, expect, it, vi } from 'vitest';
+import { VoiceSession, type VoiceSessionDependencies } from '../src/offscreen/voice-session.js';
+import type { VoiceStatusMessage } from '../src/types.js';
+
+class FakeTrack {
+  readonly kind: 'audio' | 'video';
+  enabled = true;
+  readonly stop = vi.fn();
+  private readonly listeners = new Map<string, Set<() => void>>();
+
+  constructor(kind: 'audio' | 'video' = 'audio') {
+    this.kind = kind;
+  }
+
+  addEventListener(type: string, listener: () => void): void {
+    const listeners = this.listeners.get(type) ?? new Set();
+    listeners.add(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  removeEventListener(type: string, listener: () => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  end(): void {
+    for (const listener of this.listeners.get('ended') ?? []) listener();
+  }
+}
+
+class FakeStream {
+  constructor(private readonly tracks: FakeTrack[]) {}
+
+  getTracks(): FakeTrack[] {
+    return this.tracks;
+  }
+
+  getAudioTracks(): FakeTrack[] {
+    return this.tracks.filter((track) => track.kind === 'audio');
+  }
+}
+
+function audioContextFake() {
+  const source = { connect: vi.fn(), disconnect: vi.fn() };
+  const gain = {
+    gain: { value: 1 },
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+  };
+  const context = {
+    destination: {},
+    createMediaStreamSource: vi.fn(() => source),
+    createGain: vi.fn(() => gain),
+    close: vi.fn(async () => undefined),
+  };
+  return { context, source, gain };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function setup(options?: {
+  getUserMedia?: VoiceSessionDependencies['getUserMedia'];
+  replaceTrack?: (track: MediaStreamTrack | null) => Promise<void>;
+}) {
+  const microphone = new FakeTrack('audio');
+  const stream = new FakeStream([microphone]);
+  const replaceTrack = vi.fn(options?.replaceTrack ?? (async () => undefined));
+  const getUserMedia = vi.fn(
+    options?.getUserMedia ?? (async () => stream as unknown as MediaStream),
+  );
+  const contexts: ReturnType<typeof audioContextFake>[] = [];
+  const states: Array<{ enabled: boolean; muted: boolean }> = [];
+  const statuses: VoiceStatusMessage[] = [];
+  const voice = new VoiceSession({
+    hostSender: { replaceTrack } as unknown as RTCRtpSender,
+    getUserMedia,
+    createAudioContext: () => {
+      const fake = audioContextFake();
+      contexts.push(fake);
+      return fake.context as unknown as AudioContext;
+    },
+    onLocalState: (state) => states.push(state),
+    onStatus: (status) => statuses.push(status),
+  });
+  return { voice, microphone, stream, replaceTrack, getUserMedia, contexts, states, statuses };
+}
+
+async function flush(): Promise<void> {
+  for (let index = 0; index < 8; index += 1) await Promise.resolve();
+}
+
+describe('VoiceSession', () => {
+  it('does not request microphone during construction', () => {
+    const { voice, getUserMedia } = setup();
+
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(voice.localPhase).toBe('off');
+  });
+
+  it('enables with audio processing constraints and keeps only the first audio track', async () => {
+    const firstAudio = new FakeTrack('audio');
+    const secondAudio = new FakeTrack('audio');
+    const video = new FakeTrack('video');
+    const stream = new FakeStream([firstAudio, secondAudio, video]);
+    const getUserMedia = vi.fn(async () => stream as unknown as MediaStream);
+    const { voice, replaceTrack, states, statuses } = setup({ getUserMedia });
+
+    await voice.enableHostMicrophone();
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(getUserMedia).toHaveBeenCalledWith({
+      video: false,
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    expect(secondAudio.stop).toHaveBeenCalledOnce();
+    expect(video.stop).toHaveBeenCalledOnce();
+    expect(firstAudio.stop).not.toHaveBeenCalled();
+    expect(replaceTrack).toHaveBeenCalledWith(firstAudio);
+    expect(states).toEqual([{ enabled: true, muted: false }]);
+    expect(statuses.at(-1)).toMatchObject({ localPhase: 'live' });
+    expect(statuses.at(-1)).not.toHaveProperty('error');
+  });
+
+  it('coalesces concurrent and repeated enable requests', async () => {
+    const request = deferred<MediaStream>();
+    const getUserMedia = vi.fn(() => request.promise);
+    const { voice, stream, replaceTrack } = setup({ getUserMedia });
+
+    const first = voice.enableHostMicrophone();
+    const second = voice.enableHostMicrophone();
+    expect(getUserMedia).toHaveBeenCalledOnce();
+
+    request.resolve(stream as unknown as MediaStream);
+    await Promise.all([first, second]);
+    await voice.enableHostMicrophone();
+
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(replaceTrack).toHaveBeenCalledOnce();
+  });
+
+  it('mutes and unmutes without stopping the microphone', async () => {
+    const { voice, microphone, states, statuses } = setup();
+    await voice.enableHostMicrophone();
+
+    await voice.setHostMuted(true);
+    expect(microphone.enabled).toBe(false);
+    expect(microphone.stop).not.toHaveBeenCalled();
+    expect(states.at(-1)).toEqual({ enabled: true, muted: true });
+    expect(statuses.at(-1)?.localPhase).toBe('muted');
+
+    await voice.setHostMuted(false);
+    expect(microphone.enabled).toBe(true);
+    expect(states.at(-1)).toEqual({ enabled: true, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('live');
+  });
+
+  it('disables the sender before stopping every local track', async () => {
+    const order: string[] = [];
+    const audio = new FakeTrack('audio');
+    const extra = new FakeTrack('video');
+    audio.stop.mockImplementation(() => order.push('stop-audio'));
+    extra.stop.mockImplementation(() => order.push('stop-extra'));
+    const stream = new FakeStream([audio, extra]);
+    const getUserMedia = vi.fn(async () => stream as unknown as MediaStream);
+    const { voice, replaceTrack, states, statuses } = setup({
+      getUserMedia,
+      replaceTrack: async (track) => {
+        if (track === null) order.push('replace-null');
+      },
+    });
+    await voice.enableHostMicrophone();
+
+    await voice.disableHostMicrophone();
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(order).toEqual(['stop-extra', 'replace-null', 'stop-audio']);
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)).toMatchObject({ localPhase: 'off' });
+    expect(statuses.at(-1)).not.toHaveProperty('error');
+  });
+
+  it('maps permission denial to a generic denied status without exposing the error', async () => {
+    const getUserMedia = vi.fn(async () => {
+      throw new DOMException('secret device label and credential', 'NotAllowedError');
+    });
+    const { voice, states, statuses } = setup({ getUserMedia });
+
+    await voice.enableHostMicrophone();
+
+    expect(voice.localPhase).toBe('denied');
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)).toEqual({
+      type: 'VOICE_STATUS',
+      localPhase: 'denied',
+      remoteEnabled: false,
+      remoteMuted: false,
+      remoteVolume: 1,
+      error: 'Microphone permission denied',
+    });
+    expect(JSON.stringify(statuses)).not.toContain('secret');
+  });
+
+  it('clears the sender and publishes unavailable when the local track ends', async () => {
+    const { voice, microphone, replaceTrack, states, statuses } = setup();
+    await voice.enableHostMicrophone();
+
+    microphone.end();
+    await flush();
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)).toMatchObject({
+      localPhase: 'unavailable',
+      error: 'Microphone became unavailable',
+    });
+  });
+
+  it('owns one remote source-gain-destination graph and safely replaces it', async () => {
+    const { voice, contexts } = setup();
+    const remoteTrack = new FakeTrack('audio');
+    const firstStream = new FakeStream([remoteTrack]);
+    const secondStream = new FakeStream([remoteTrack]);
+
+    voice.attachRemoteTrack(remoteTrack as unknown as MediaStreamTrack, firstStream as unknown as MediaStream);
+    const first = contexts[0]!;
+    expect(first.context.createMediaStreamSource).toHaveBeenCalledWith(firstStream);
+    expect(first.source.connect).toHaveBeenCalledWith(first.gain);
+    expect(first.gain.connect).toHaveBeenCalledWith(first.context.destination);
+
+    voice.attachRemoteTrack(remoteTrack as unknown as MediaStreamTrack, secondStream as unknown as MediaStream);
+    await flush();
+
+    expect(first.source.disconnect).toHaveBeenCalledOnce();
+    expect(first.gain.disconnect).toHaveBeenCalledOnce();
+    expect(first.context.close).toHaveBeenCalledOnce();
+    expect(contexts).toHaveLength(2);
+  });
+
+  it('applies remote state while muted forces gain zero without losing chosen volume', () => {
+    const { voice, contexts, statuses } = setup();
+    const track = new FakeTrack('audio');
+    voice.attachRemoteTrack(track as unknown as MediaStreamTrack, new FakeStream([track]) as unknown as MediaStream);
+    voice.setRemoteVolume(0.35);
+
+    voice.applyRemoteState({ enabled: true, muted: true });
+    expect(contexts[0]!.gain.gain.value).toBe(0);
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: true, remoteMuted: true, remoteVolume: 0.35 });
+
+    voice.applyRemoteState({ enabled: true, muted: false });
+    expect(contexts[0]!.gain.gain.value).toBe(0.35);
+    expect(statuses.at(-1)?.remoteVolume).toBe(0.35);
+
+    voice.applyRemoteState({ enabled: false, muted: false });
+    expect(contexts[0]!.gain.gain.value).toBe(0);
+  });
+
+  it.each([
+    [-1, 0],
+    [0.4, 0.4],
+    [2, 1],
+    [Number.NaN, 1],
+    [Number.POSITIVE_INFINITY, 1],
+    [Number.NEGATIVE_INFINITY, 1],
+  ])('normalizes remote volume %s to %s', (input, expected) => {
+    const { voice, statuses } = setup();
+
+    voice.setRemoteVolume(input);
+
+    expect(statuses.at(-1)?.remoteVolume).toBe(expected);
+  });
+
+  it('dispose is idempotent and cleans local and remote resources', async () => {
+    const { voice, microphone, replaceTrack, contexts, states, statuses } = setup();
+    await voice.enableHostMicrophone();
+    const remote = new FakeTrack('audio');
+    voice.attachRemoteTrack(remote as unknown as MediaStreamTrack, new FakeStream([remote]) as unknown as MediaStream);
+
+    await voice.dispose();
+    await voice.dispose();
+
+    expect(replaceTrack.mock.calls.filter(([track]) => track === null)).toHaveLength(1);
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(contexts[0]!.source.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.gain.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+  });
+
+  it('stops a late microphone stream after disable and never publishes live', async () => {
+    const request = deferred<MediaStream>();
+    const getUserMedia = vi.fn(() => request.promise);
+    const { voice, microphone, stream, states, statuses } = setup({ getUserMedia });
+
+    const enabling = voice.enableHostMicrophone();
+    await voice.disableHostMicrophone();
+    request.resolve(stream as unknown as MediaStream);
+    await enabling;
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(states).not.toContainEqual({ enabled: true, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+  });
+
+  it('stops a late microphone stream after dispose and never publishes live', async () => {
+    const request = deferred<MediaStream>();
+    const getUserMedia = vi.fn(() => request.promise);
+    const { voice, microphone, stream, states } = setup({ getUserMedia });
+
+    const enabling = voice.enableHostMicrophone();
+    await voice.dispose();
+    request.resolve(stream as unknown as MediaStream);
+    await enabling;
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(states).not.toContainEqual({ enabled: true, muted: false });
+  });
+
+  it('recovers safely when enabling replaceTrack fails', async () => {
+    const { voice, microphone, replaceTrack, states, statuses } = setup({
+      replaceTrack: async (track) => {
+        if (track !== null) throw new Error('secret sender failure');
+      },
+    });
+
+    await voice.enableHostMicrophone();
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)).toMatchObject({
+      localPhase: 'unavailable',
+      error: 'Microphone became unavailable',
+    });
+    expect(JSON.stringify(statuses)).not.toContain('secret');
+  });
+
+  it('still stops tracks and publishes off when disabling replaceTrack fails', async () => {
+    let failNullReplacement = false;
+    const { voice, microphone, states, statuses } = setup({
+      replaceTrack: async (track) => {
+        if (track === null && failNullReplacement) throw new Error('sender failure');
+      },
+    });
+    await voice.enableHostMicrophone();
+    failNullReplacement = true;
+
+    await expect(voice.disableHostMicrophone()).resolves.toBeUndefined();
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+  });
+
+  it('does not log media identifiers or raw failures', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const getUserMedia = vi.fn(async () => {
+      throw new DOMException('device-id=private credential=private', 'NotAllowedError');
+    });
+    const { voice } = setup({ getUserMedia });
+
+    await voice.enableHostMicrophone();
+
+    expect(log).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+});
