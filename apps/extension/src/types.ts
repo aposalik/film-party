@@ -33,6 +33,27 @@ export interface CaptureEndedMessage {
   reason: 'track-ended' | 'source-unavailable' | 'connection-failed';
 }
 
+export type VoicePhase = 'off' | 'requesting' | 'live' | 'muted' | 'denied' | 'unavailable';
+
+export interface SetHostVoiceMessage {
+  type: 'SET_HOST_VOICE';
+  action: 'enable' | 'mute' | 'unmute' | 'disable';
+}
+
+export interface SetViewerVoiceVolumeMessage {
+  type: 'SET_VIEWER_VOICE_VOLUME';
+  volume: number;
+}
+
+export interface VoiceStatusMessage {
+  type: 'VOICE_STATUS';
+  localPhase: VoicePhase;
+  remoteEnabled: boolean;
+  remoteMuted: boolean;
+  remoteVolume: number;
+  error?: string;
+}
+
 export interface PlaybackObservation {
   status: PlaybackState['status'];
   positionMs: number;
@@ -68,16 +89,22 @@ export interface SessionState {
   captureTabId: number;
   lastStatus?: ConnectionStatusMessage;
   lastPlayback?: PlaybackState;
+  lastVoice?: VoiceStatusMessage;
 }
 
-export type OffscreenMessage = StartCaptureMessage | StopCaptureMessage;
+export type OffscreenMessage =
+  | StartCaptureMessage
+  | StopCaptureMessage
+  | SetHostVoiceMessage
+  | SetViewerVoiceVolumeMessage;
 export type ContentMessage = PlaybackCommandMessage;
 export type FromContentMessage = PlaybackStateFromContentMessage | PlayerAvailabilityMessage;
 export type FromOffscreenMessage =
   | ConnectionStatusMessage
   | PlaybackStateMessage
   | PlaybackCommandMessage
-  | CaptureEndedMessage;
+  | CaptureEndedMessage
+  | VoiceStatusMessage;
 
 export interface TurnCredentials {
   username: string;
