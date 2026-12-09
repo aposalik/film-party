@@ -11,11 +11,24 @@ import type {
   SessionState,
   StartSharingResponse,
   TurnCredentials,
+  VoiceStatusMessage,
 } from '../types.js';
 
 const OFFSCREEN_URL = chrome.runtime.getURL('offscreen/offscreen.html');
 const OFFSCREEN_JUSTIFICATION =
   'Owns the tab MediaStream, local audio monitor, and RTCPeerConnection.';
+const DEFAULT_VOICE_STATUS = {
+  type: 'VOICE_STATUS',
+  localPhase: 'off',
+  remoteEnabled: false,
+  remoteMuted: false,
+  remoteVolume: 1,
+} satisfies VoiceStatusMessage;
+
+type VoiceControlMessage = Extract<
+  OffscreenMessage,
+  { type: 'SET_HOST_VOICE' | 'SET_VIEWER_VOICE_VOLUME' }
+>;
 
 async function ensureOffscreenDocument(): Promise<void> {
   if (await chrome.offscreen.hasDocument()) return;
@@ -37,6 +50,15 @@ async function closeOffscreenDocument(): Promise<void> {
 async function sendToOffscreen(message: OffscreenMessage | FromContentMessage): Promise<void> {
   await ensureOffscreenDocument();
   await chrome.runtime.sendMessage(message);
+}
+
+async function sendVoiceControlToExistingOffscreen(
+  message: VoiceControlMessage,
+): Promise<boolean> {
+  if (!(await getSession())) return false;
+  if (!(await chrome.offscreen.hasDocument())) return false;
+  const response = (await chrome.runtime.sendMessage(message)) as { ok?: unknown } | undefined;
+  return response?.ok === true;
 }
 
 async function getSession(): Promise<SessionState | null> {
@@ -139,6 +161,7 @@ async function startCapture(tabId: number, rawBackendUrl: string): Promise<Sessi
     await setSession({
       ...provisional,
       lastStatus: { type: 'CONNECTION_STATUS', status: 'capturing' },
+      lastVoice: { ...DEFAULT_VOICE_STATUS },
     });
     return provisional;
   } catch (error) {
@@ -151,11 +174,14 @@ async function startCapture(tabId: number, rawBackendUrl: string): Promise<Sessi
 
 async function stopCapture(endActiveRoom: boolean): Promise<void> {
   const session = await getSession();
-  if (await chrome.offscreen.hasDocument()) {
-    await chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' } satisfies OffscreenMessage).catch(
-      () => undefined,
-    );
-  }
+  await chrome.offscreen
+    .hasDocument()
+    .then(async (hasDocument) => {
+      if (hasDocument) {
+        await chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' } satisfies OffscreenMessage);
+      }
+    })
+    .catch(() => undefined);
   await closeOffscreenDocument().catch(() => undefined);
   if (session && endActiveRoom) await endRoom(session);
   await chrome.storage.session.remove('session');
@@ -172,6 +198,10 @@ async function handleOffscreenMessage(message: FromOffscreenMessage): Promise<vo
   }
   if (message.type === 'PLAYBACK_STATE') {
     await setSession({ ...session, lastPlayback: message.state });
+    return;
+  }
+  if (message.type === 'VOICE_STATUS') {
+    await setSession({ ...session, lastVoice: message });
     return;
   }
   if (message.type === 'PLAYBACK_COMMAND') {
@@ -226,6 +256,30 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   if (typed.type === 'STOP_SHARING') {
     stopCapture(true)
       .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (typed.type === 'SET_HOST_VOICE') {
+    const action = (message as { action?: unknown }).action;
+    if (action !== 'enable' && action !== 'mute' && action !== 'unmute' && action !== 'disable') {
+      sendResponse({ ok: false });
+      return;
+    }
+    sendVoiceControlToExistingOffscreen({ type: 'SET_HOST_VOICE', action })
+      .then((ok) => sendResponse({ ok }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (typed.type === 'SET_VIEWER_VOICE_VOLUME') {
+    const volume = (message as { volume?: unknown }).volume;
+    if (typeof volume !== 'number' || !Number.isFinite(volume) || volume < 0 || volume > 1) {
+      sendResponse({ ok: false });
+      return;
+    }
+    sendVoiceControlToExistingOffscreen({ type: 'SET_VIEWER_VOICE_VOLUME', volume })
+      .then((ok) => sendResponse({ ok }))
       .catch(() => sendResponse({ ok: false }));
     return true;
   }

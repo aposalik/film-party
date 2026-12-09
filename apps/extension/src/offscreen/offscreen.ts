@@ -501,9 +501,25 @@ async function handleHostVoiceAction(
   }
 }
 
-chrome.runtime.onMessage.addListener((message: unknown, sender) => {
+function acknowledgeAction(
+  action: Promise<void>,
+  sendResponse: (response: { ok: boolean }) => void,
+): void {
+  action.then(
+    () => sendResponse({ ok: true }),
+    () => sendResponse({ ok: false }),
+  );
+}
+
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || !message || typeof message !== 'object') return;
   const typed = message as OffscreenMessage | FromContentMessage;
+  const requiresServiceWorker =
+    typed.type === 'START_CAPTURE' ||
+    typed.type === 'STOP_CAPTURE' ||
+    typed.type === 'SET_HOST_VOICE' ||
+    typed.type === 'SET_VIEWER_VOICE_VOLUME';
+  if (requiresServiceWorker && (sender.tab !== undefined || sender.documentId !== undefined)) return;
   if (typed.type === 'START_CAPTURE') {
     void startSession(typed).catch(() => {
       notifyStatus('error', 'Tab capture failed');
@@ -511,15 +527,26 @@ chrome.runtime.onMessage.addListener((message: unknown, sender) => {
       void stopSession(false);
     });
   } else if (typed.type === 'STOP_CAPTURE') {
-    void stopSession();
+    acknowledgeAction(stopSession(), sendResponse);
+    return true;
   } else if (typed.type === 'SET_HOST_VOICE') {
     const session = activeSession;
-    if (!session) return;
-    void handleHostVoiceAction(session, typed.action).catch(() => {
-      if (activeSession === session) notifyStatus('error', 'Unable to update voice settings');
-    });
+    acknowledgeAction(
+      session
+        ? handleHostVoiceAction(session, typed.action)
+        : Promise.reject(new Error('No active session')),
+      sendResponse,
+    );
+    return true;
   } else if (typed.type === 'SET_VIEWER_VOICE_VOLUME') {
-    activeSession?.voiceSession.setRemoteVolume(typed.volume);
+    acknowledgeAction(
+      Promise.resolve().then(() => {
+        if (!activeSession) throw new Error('No active session');
+        activeSession.voiceSession.setRemoteVolume(typed.volume);
+      }),
+      sendResponse,
+    );
+    return true;
   } else if (typed.type === 'PLAYBACK_STATE_FROM_CONTENT') {
     if (!activeSession) return;
     const state = activeSession.sequencer.enqueue(typed.state as PlaybackObservation);

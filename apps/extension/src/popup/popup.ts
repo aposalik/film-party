@@ -8,15 +8,78 @@ const btnStop = document.getElementById('btn-stop') as HTMLButtonElement;
 const btnCopy = document.getElementById('btn-copy') as HTMLButtonElement;
 const inviteUrlEl = document.getElementById('invite-url') as HTMLDivElement;
 const roomEl = document.getElementById('room-id') as HTMLElement;
+const voiceSection = document.getElementById('voice-section') as HTMLElement;
+const voiceStatusEl = document.getElementById('voice-status') as HTMLParagraphElement;
+const micLiveEl = document.getElementById('mic-live') as HTMLSpanElement;
+const btnVoiceEnable = document.getElementById('btn-voice-enable') as HTMLButtonElement;
+const btnVoiceMute = document.getElementById('btn-voice-mute') as HTMLButtonElement;
+const btnVoiceDisable = document.getElementById('btn-voice-disable') as HTMLButtonElement;
+const remoteVoiceStatusEl = document.getElementById('remote-voice-status') as HTMLParagraphElement;
+const remoteVolumeInput = document.getElementById('remote-voice-volume') as HTMLInputElement;
+const remoteVolumeValue = document.getElementById('remote-volume-value') as HTMLSpanElement;
 
 let inviteUrl: string | null = null;
+let currentSession: SessionState | null = null;
+let voiceActionPending = false;
+let voiceActionFailed = false;
+
+type HostVoiceAction = 'enable' | 'mute' | 'unmute' | 'disable';
+
+const DEFAULT_VOICE_STATUS: NonNullable<SessionState['lastVoice']> = {
+  type: 'VOICE_STATUS',
+  localPhase: 'off',
+  remoteEnabled: false,
+  remoteMuted: false,
+  remoteVolume: 1,
+};
 
 function setStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
   statusEl.textContent = text;
   statusEl.dataset['tone'] = tone;
 }
 
+function renderVoice(session: SessionState): void {
+  const voice = session.lastVoice ?? DEFAULT_VOICE_STATUS;
+  const phase = voice.localPhase;
+  const busy = voiceActionPending || phase === 'requesting';
+  const canEnable = phase === 'off' || phase === 'denied' || phase === 'unavailable';
+  const canManage = phase === 'live' || phase === 'muted';
+  const phaseLabels = {
+    off: 'Microphone is off.',
+    requesting: 'Requesting microphone permission…',
+    live: 'Microphone live — the Android viewer can hear you.',
+    muted: 'Microphone is muted.',
+    denied: 'Microphone permission denied. Movie sharing continues.',
+    unavailable: 'Microphone unavailable. Movie sharing continues.',
+  } satisfies Record<typeof phase, string>;
+
+  voiceStatusEl.textContent = voiceActionFailed
+    ? 'Voice action could not be completed.'
+    : phaseLabels[phase];
+  voiceStatusEl.dataset['phase'] = phase;
+  micLiveEl.hidden = phase !== 'live';
+
+  btnVoiceEnable.hidden = !canEnable;
+  btnVoiceMute.hidden = !canManage;
+  btnVoiceDisable.hidden = !canManage;
+  btnVoiceMute.textContent = phase === 'muted' ? 'UNMUTE MICROPHONE' : 'MUTE MICROPHONE';
+  btnVoiceEnable.disabled = busy;
+  btnVoiceMute.disabled = busy;
+  btnVoiceDisable.disabled = busy;
+
+  remoteVoiceStatusEl.textContent = !voice.remoteEnabled
+    ? 'Android voice is off.'
+    : voice.remoteMuted
+      ? 'Android voice is muted.'
+      : 'Android voice is live.';
+  remoteVoiceStatusEl.dataset['muted'] = String(voice.remoteEnabled && voice.remoteMuted);
+  remoteVolumeInput.value = String(voice.remoteVolume);
+  remoteVolumeValue.textContent = `${Math.round(voice.remoteVolume * 100)}%`;
+  remoteVolumeInput.disabled = busy || !voice.remoteEnabled;
+}
+
 function setSharingState(session: SessionState | null): void {
+  currentSession = session;
   const sharing = session !== null;
   inviteUrl = session?.androidInviteUrl ?? null;
   btnStart.hidden = sharing;
@@ -24,15 +87,18 @@ function setSharingState(session: SessionState | null): void {
   btnCopy.hidden = !sharing;
   inviteUrlEl.hidden = !sharing;
   roomEl.hidden = !sharing;
+  voiceSection.hidden = !sharing;
   backendInput.disabled = sharing;
   if (session) {
     inviteUrlEl.textContent = session.androidInviteUrl;
     roomEl.textContent = `ROOM ${session.roomId.slice(0, 8)}…${session.roomId.slice(-4)}`;
     const status = session.lastStatus;
     setStatus(statusLabel(status), statusTone(status));
+    renderVoice(session);
   } else {
     inviteUrlEl.textContent = '';
     roomEl.textContent = '';
+    voiceActionFailed = false;
     setStatus('Ready to share the active tab.');
   }
 }
@@ -62,6 +128,28 @@ function statusTone(status: SessionState['lastStatus']): 'neutral' | 'ok' | 'err
 async function loadSession(): Promise<void> {
   const session = await chrome.runtime.sendMessage({ type: 'GET_SESSION' }) as SessionState | null;
   setSharingState(session);
+}
+
+async function sendVoiceMessage(message: {
+  type: 'SET_HOST_VOICE';
+  action: HostVoiceAction;
+} | {
+  type: 'SET_VIEWER_VOICE_VOLUME';
+  volume: number;
+}): Promise<void> {
+  if (!currentSession || voiceActionPending) return;
+  voiceActionPending = true;
+  voiceActionFailed = false;
+  renderVoice(currentSession);
+  try {
+    const response = await chrome.runtime.sendMessage(message) as { ok?: unknown } | undefined;
+    voiceActionFailed = response?.ok !== true;
+  } catch {
+    voiceActionFailed = true;
+  }
+  await loadSession().catch(() => undefined);
+  voiceActionPending = false;
+  if (currentSession) renderVoice(currentSession);
 }
 
 void loadSession();
@@ -109,6 +197,28 @@ btnCopy.addEventListener('click', async () => {
   } catch {
     setStatus('Clipboard permission was denied.', 'error');
   }
+});
+
+btnVoiceEnable.addEventListener('click', () => {
+  void sendVoiceMessage({ type: 'SET_HOST_VOICE', action: 'enable' });
+});
+
+btnVoiceMute.addEventListener('click', () => {
+  const action = currentSession?.lastVoice?.localPhase === 'muted' ? 'unmute' : 'mute';
+  void sendVoiceMessage({ type: 'SET_HOST_VOICE', action });
+});
+
+btnVoiceDisable.addEventListener('click', () => {
+  void sendVoiceMessage({ type: 'SET_HOST_VOICE', action: 'disable' });
+});
+
+remoteVolumeInput.addEventListener('change', () => {
+  const volume = Number(remoteVolumeInput.value);
+  if (!Number.isFinite(volume)) return;
+  void sendVoiceMessage({
+    type: 'SET_VIEWER_VOICE_VOLUME',
+    volume: Math.min(1, Math.max(0, volume)),
+  });
 });
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
