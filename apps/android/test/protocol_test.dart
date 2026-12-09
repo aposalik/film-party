@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watch_together/models/voice_state.dart';
 import 'package:watch_together/src/controller/watch_controller.dart';
 import 'package:watch_together/src/protocol/protocol.dart';
 
@@ -65,5 +66,107 @@ void main() {
     expect(reducePlayback(state(5), state(4)).revision, 5);
     expect(reducePlayback(state(5), state(6)).revision, 6);
     expect(reducePlayback(null, state(1)).revision, 1);
+  });
+
+  Map<String, Object?> voiceEnvelope(Object? payload) => {
+    'protocolVersion': 1,
+    'eventId': '7b8ed8af-a283-4ab8-b99b-fd813982f230',
+    'sentAt': '2026-12-08T00:00:00.000Z',
+    'type': 'voice.state',
+    'payload': payload,
+  };
+
+  test('decodes authenticated host and viewer voice.state events', () {
+    for (final role in ['host', 'viewer']) {
+      final event = decodeServerEvent(
+        voiceEnvelope({
+          'from': role,
+          'enabled': true,
+          'muted': role == 'viewer',
+        }),
+      );
+
+      expect(event, isA<VoiceStateEvent>());
+      final voice = event as VoiceStateEvent;
+      expect(voice.from.name, role);
+      expect(
+        voice.state.phase,
+        role == 'viewer' ? VoicePhase.muted : VoicePhase.live,
+      );
+    }
+  });
+
+  test('rejects malformed voice.state roles', () {
+    for (final role in ['admin', 1, null]) {
+      expect(
+        () => decodeServerEvent(
+          voiceEnvelope({'from': role, 'enabled': true, 'muted': false}),
+        ),
+        throwsA(isA<ProtocolException>()),
+      );
+    }
+  });
+
+  test('rejects malformed voice.state flag types', () {
+    expect(
+      () => decodeServerEvent(
+        voiceEnvelope({'from': 'host', 'enabled': 1, 'muted': false}),
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(
+      () => decodeServerEvent(
+        voiceEnvelope({'from': 'host', 'enabled': true, 'muted': 'false'}),
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+  });
+
+  test('rejects invalid and extra voice.state fields', () {
+    expect(
+      () => decodeServerEvent(
+        voiceEnvelope({'from': 'host', 'enabled': false, 'muted': true}),
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(
+      () => decodeServerEvent(
+        voiceEnvelope({
+          'from': 'host',
+          'enabled': true,
+          'muted': false,
+          'deviceLabel': 'Built-in Microphone',
+        }),
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(
+      () => decodeServerEvent({
+        ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+        'extra': true,
+      }),
+      throwsA(isA<ProtocolException>()),
+    );
+  });
+
+  test('rejects malformed voice.state envelopes', () {
+    expect(
+      () => decodeServerEvent(voiceEnvelope('invalid')),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(
+      () => decodeServerEvent({
+        ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+        'protocolVersion': 2,
+      }),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(
+      () => decodeServerEvent({
+        ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+        'sentAt': 'not-a-date',
+      }),
+      throwsA(isA<ProtocolException>()),
+    );
   });
 }

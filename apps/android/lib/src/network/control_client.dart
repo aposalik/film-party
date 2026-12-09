@@ -6,29 +6,43 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../protocol/protocol.dart';
 
+typedef ControlTransportFactory = ControlTransport Function(Uri socketUri);
+
+abstract interface class ControlTransport {
+  Future<void> get ready;
+  Stream<Object?> get messages;
+  void send(String message);
+  Future<void> close([int? code, String? reason]);
+}
+
 class ControlClient {
-  ControlClient({Uuid? uuid, DateTime Function()? now})
-    : _uuid = uuid ?? const Uuid(),
-      _now = now ?? DateTime.now;
+  ControlClient({
+    Uuid? uuid,
+    DateTime Function()? now,
+    ControlTransportFactory? transportFactory,
+  }) : _uuid = uuid ?? const Uuid(),
+       _now = now ?? DateTime.now,
+       _transportFactory = transportFactory ?? _WebSocketControlTransport.new;
 
   final Uuid _uuid;
   final DateTime Function() _now;
+  final ControlTransportFactory _transportFactory;
   final StreamController<ServerEvent> _events = StreamController.broadcast();
-  WebSocketChannel? _channel;
+  ControlTransport? _transport;
   StreamSubscription<Object?>? _subscription;
   bool _closed = false;
 
   Stream<ServerEvent> get events => _events.stream;
 
   Future<void> connect(Uri socketUri, String token) async {
-    if (_channel != null) {
+    if (_transport != null) {
       throw StateError('Control client is already connected');
     }
     _closed = false;
-    final channel = WebSocketChannel.connect(socketUri);
-    _channel = channel;
-    await channel.ready;
-    _subscription = channel.stream.listen(
+    final transport = _transportFactory(socketUri);
+    _transport = transport;
+    await transport.ready;
+    _subscription = transport.messages.listen(
       (raw) {
         try {
           _events.add(decodeServerEvent(raw));
@@ -53,13 +67,17 @@ class ControlClient {
   void sendChat(String text) => _send('chat.send', {'text': text.trim()});
   void sendPlayback(PlaybackCommand command) =>
       _send('playback.command', command.toJson());
+  void sendVoiceState({required bool enabled, required bool muted}) => _send(
+    'voice.state',
+    {'enabled': enabled, 'muted': enabled ? muted : false},
+  );
 
   void _send(String type, Map<String, dynamic> payload) {
-    final channel = _channel;
-    if (channel == null || _closed) {
+    final transport = _transport;
+    if (transport == null || _closed) {
       throw StateError('Control socket is not connected');
     }
-    channel.sink.add(
+    transport.send(
       jsonEncode(clientEnvelope(type, payload, _uuid.v4(), _now())),
     );
   }
@@ -69,14 +87,34 @@ class ControlClient {
     _closed = true;
     await _subscription?.cancel();
     _subscription = null;
-    await _channel?.sink.close(1000, 'Client closed');
-    _channel = null;
+    await _transport?.close(1000, 'Client closed');
+    _transport = null;
   }
 
   Future<void> dispose() async {
     await close();
     await _events.close();
   }
+}
+
+class _WebSocketControlTransport implements ControlTransport {
+  _WebSocketControlTransport(Uri socketUri)
+    : _channel = WebSocketChannel.connect(socketUri);
+
+  final WebSocketChannel _channel;
+
+  @override
+  Future<void> get ready => _channel.ready;
+
+  @override
+  Stream<Object?> get messages => _channel.stream;
+
+  @override
+  void send(String message) => _channel.sink.add(message);
+
+  @override
+  Future<void> close([int? code, String? reason]) =>
+      _channel.sink.close(code, reason);
 }
 
 class ControlDisconnectedException implements Exception {

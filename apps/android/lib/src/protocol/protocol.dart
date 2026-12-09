@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../../models/voice_state.dart';
+
 enum ActorRole { host, viewer }
 
 enum PlaybackStatus { idle, playing, paused, seeking, ended }
@@ -167,6 +169,18 @@ class PlaybackCommandEvent extends ServerEvent {
   final Map<String, dynamic> command;
 }
 
+class VoiceStateEvent extends ServerEvent {
+  const VoiceStateEvent(
+    super.eventId,
+    super.sentAt, {
+    required this.from,
+    required this.state,
+  });
+
+  final ActorRole from;
+  final VoiceState state;
+}
+
 class ChatMessage extends ServerEvent {
   const ChatMessage(
     super.eventId,
@@ -206,6 +220,8 @@ ServerEvent decodeServerEvent(Object? raw) {
     throw const ProtocolException('Invalid protocol envelope');
   }
   final type = _string(root, 'type');
+  if (type == 'voice.state') return _decodeVoiceStateEvent(root);
+
   final id = _string(root, 'eventId');
   final sentAt = DateTime.parse(_string(root, 'sentAt'));
   final payload = _map(root, 'payload');
@@ -269,6 +285,49 @@ ServerEvent decodeServerEvent(Object? raw) {
     _ => throw ProtocolException('Unknown event type: $type'),
   };
 }
+
+VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
+  if (!_hasExactKeys(root, const {
+    'protocolVersion',
+    'eventId',
+    'sentAt',
+    'type',
+    'payload',
+  })) {
+    throw const ProtocolException('Invalid voice.state envelope');
+  }
+
+  final eventId = _string(root, 'eventId');
+  final sentAt = DateTime.tryParse(_string(root, 'sentAt'));
+  if (sentAt == null) {
+    throw const ProtocolException('Invalid voice.state sentAt');
+  }
+  final payload = _map(root, 'payload');
+  if (!_hasExactKeys(payload, const {'from', 'enabled', 'muted'})) {
+    throw const ProtocolException('Invalid voice.state payload');
+  }
+
+  final from = switch (payload['from']) {
+    'host' => ActorRole.host,
+    'viewer' => ActorRole.viewer,
+    _ => throw const ProtocolException('Invalid voice.state sender'),
+  };
+  final enabled = _bool(payload, 'enabled');
+  final muted = _bool(payload, 'muted');
+  if (!enabled && muted) {
+    throw const ProtocolException('Disabled voice cannot be muted');
+  }
+
+  return VoiceStateEvent(
+    eventId,
+    sentAt,
+    from: from,
+    state: VoiceState.fromWire(enabled: enabled, muted: muted),
+  );
+}
+
+bool _hasExactKeys(Map<String, dynamic> value, Set<String> expected) =>
+    value.length == expected.length && value.keys.every(expected.contains);
 
 Map<String, dynamic> clientEnvelope(
   String type,

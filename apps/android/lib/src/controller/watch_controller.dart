@@ -161,7 +161,7 @@ class WatchController extends ChangeNotifier {
           }
           errorMessage = _protocolErrorMessage(event.code, event.message);
           _notify();
-        case SignalAnswer() || PlaybackCommandEvent():
+        case SignalAnswer() || PlaybackCommandEvent() || VoiceStateEvent():
           break;
       }
     } catch (_) {
