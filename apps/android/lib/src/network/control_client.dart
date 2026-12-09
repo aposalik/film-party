@@ -30,35 +30,54 @@ class ControlClient {
   final StreamController<ServerEvent> _events = StreamController.broadcast();
   ControlTransport? _transport;
   StreamSubscription<Object?>? _subscription;
+  Future<void>? _closeFuture;
   bool _closed = false;
 
   Stream<ServerEvent> get events => _events.stream;
 
   Future<void> connect(Uri socketUri, String token) async {
-    if (_transport != null) {
+    if (_transport != null || _closeFuture != null) {
       throw StateError('Control client is already connected');
     }
+
     _closed = false;
     final transport = _transportFactory(socketUri);
     _transport = transport;
-    await transport.ready;
-    _subscription = transport.messages.listen(
-      (raw) {
-        try {
-          _events.add(decodeServerEvent(raw));
-        } catch (error, stack) {
-          _events.addError(error, stack);
-        }
-      },
-      onError: (Object error, StackTrace stack) {
-        if (!_closed) _events.addError(error, stack);
-      },
-      onDone: () {
-        if (!_closed) _events.addError(const ControlDisconnectedException());
-      },
-      cancelOnError: false,
-    );
-    _send('session.authenticate', {'token': token});
+    try {
+      await transport.ready;
+      if (!identical(_transport, transport)) {
+        throw StateError('Control connection was cancelled');
+      }
+      _subscription = transport.messages.listen(
+        (raw) {
+          if (!identical(_transport, transport) || _events.isClosed) return;
+          try {
+            _events.add(decodeServerEvent(raw));
+          } catch (error, stack) {
+            _events.addError(error, stack);
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          _terminateTransport(transport, error, stack);
+        },
+        onDone: () {
+          _terminateTransport(transport, const ControlDisconnectedException());
+        },
+        cancelOnError: false,
+      );
+      _send('session.authenticate', {'token': token});
+    } catch (error, stack) {
+      final subscription = identical(_transport, transport)
+          ? _subscription
+          : null;
+      if (identical(_transport, transport)) {
+        _transport = null;
+        _subscription = null;
+        _closed = true;
+        await _startCleanup(subscription, transport, swallowErrors: true);
+      }
+      Error.throwWithStackTrace(error, stack);
+    }
   }
 
   void sendAnswer(String sdp) => _send('signal.answer', {'sdp': sdp});
@@ -82,18 +101,90 @@ class ControlClient {
     );
   }
 
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _subscription?.cancel();
-    _subscription = null;
-    await _transport?.close(1000, 'Client closed');
+  void _terminateTransport(
+    ControlTransport transport,
+    Object error, [
+    StackTrace? stack,
+  ]) {
+    if (!identical(_transport, transport)) return;
+
+    final subscription = _subscription;
     _transport = null;
+    _subscription = null;
+    _closed = true;
+
+    if (!_events.isClosed) {
+      if (stack == null) {
+        _events.addError(error);
+      } else {
+        _events.addError(error, stack);
+      }
+    }
+    unawaited(_startCleanup(subscription, transport, swallowErrors: true));
+  }
+
+  Future<void> close() {
+    final inFlight = _closeFuture;
+    if (inFlight != null) return inFlight;
+
+    _closed = true;
+    final subscription = _subscription;
+    final transport = _transport;
+    _subscription = null;
+    _transport = null;
+    return _startCleanup(subscription, transport);
+  }
+
+  Future<void> _startCleanup(
+    StreamSubscription<Object?>? subscription,
+    ControlTransport? transport, {
+    bool swallowErrors = false,
+  }) {
+    final inFlight = _closeFuture;
+    if (inFlight != null) return inFlight;
+
+    late final Future<void> operation;
+    operation = _cleanup(subscription, transport, swallowErrors: swallowErrors)
+        .whenComplete(() {
+          if (identical(_closeFuture, operation)) _closeFuture = null;
+        });
+    _closeFuture = operation;
+    return operation;
+  }
+
+  Future<void> _cleanup(
+    StreamSubscription<Object?>? subscription,
+    ControlTransport? transport, {
+    bool swallowErrors = false,
+  }) async {
+    Object? firstError;
+    StackTrace? firstStack;
+
+    try {
+      await subscription?.cancel();
+    } catch (error, stack) {
+      firstError = error;
+      firstStack = stack;
+    } finally {
+      try {
+        await transport?.close(1000, 'Client closed');
+      } catch (error, stack) {
+        firstError ??= error;
+        firstStack ??= stack;
+      }
+    }
+
+    if (!swallowErrors && firstError != null) {
+      Error.throwWithStackTrace(firstError, firstStack!);
+    }
   }
 
   Future<void> dispose() async {
-    await close();
-    await _events.close();
+    try {
+      await close();
+    } finally {
+      await _events.close();
+    }
   }
 }
 

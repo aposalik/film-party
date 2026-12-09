@@ -107,6 +107,20 @@ void main() {
     }
   });
 
+  test('rejects voice.state payload maps with non-string keys', () {
+    expect(
+      () => decodeServerEvent(
+        voiceEnvelope(<Object?, Object?>{
+          'from': 'host',
+          'enabled': true,
+          'muted': false,
+          1: 'invalid',
+        }),
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+  });
+
   test('rejects malformed voice.state flag types', () {
     expect(
       () => decodeServerEvent(

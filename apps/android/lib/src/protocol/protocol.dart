@@ -386,7 +386,13 @@ Map<String, dynamic> clientEnvelope(
 Map<String, dynamic> _map(Map<String, dynamic> json, String key) {
   final value = json[key];
   if (value is Map<String, dynamic>) return value;
-  if (value is Map) return Map<String, dynamic>.from(value);
+  if (value is Map) {
+    try {
+      return Map<String, dynamic>.from(value);
+    } on Object {
+      throw ProtocolException('Invalid $key');
+    }
+  }
   throw ProtocolException('Invalid $key');
 }
 
