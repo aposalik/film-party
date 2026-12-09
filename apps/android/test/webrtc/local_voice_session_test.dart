@@ -70,7 +70,10 @@ void main() {
     () async {
       final order = <String>[];
       final track = _FakeTrack('audio', onStop: () => order.add('stop'));
-      userMedia.enqueueStream(_FakeStream([track]));
+      final stream = _FakeStream([
+        track,
+      ], onDispose: () => order.add('dispose'));
+      userMedia.enqueueStream(stream);
       sender.onReplace = (value) async {
         order.add(value == null ? 'clear' : 'attach');
       };
@@ -92,8 +95,9 @@ void main() {
           VoicePhase.off,
         ]),
       );
-      expect(order, ['attach', 'clear', 'stop']);
+      expect(order, ['attach', 'clear', 'stop', 'dispose']);
       expect(track.stopCount, 1);
+      expect(stream.disposeCount, 1);
     },
   );
 
@@ -125,17 +129,20 @@ void main() {
     'maps no audio track and sender attach failure to unavailable',
     () async {
       final video = _FakeTrack('video');
-      userMedia.enqueueStream(_FakeStream([video]));
+      final noAudioStream = _FakeStream([video]);
+      userMedia.enqueueStream(noAudioStream);
 
       await session.enable();
 
       expect(session.state.phase, VoicePhase.unavailable);
       expect(video.stopCount, 1);
+      expect(noAudioStream.disposeCount, 1);
       expect(sender.replacements, [null]);
       expect(failures, 1);
 
       final audio = _FakeTrack('audio');
-      userMedia.enqueueStream(_FakeStream([audio]));
+      final failedAttachStream = _FakeStream([audio]);
+      userMedia.enqueueStream(failedAttachStream);
       sender.failNonNull = true;
 
       await session.enable();
@@ -143,6 +150,7 @@ void main() {
       expect(session.state.phase, VoicePhase.unavailable);
       expect(sender.replacements, [null, audio, null]);
       expect(audio.stopCount, 1);
+      expect(failedAttachStream.disposeCount, 1);
       expect(failures, 2);
     },
   );
@@ -343,10 +351,12 @@ void main() {
       expect(session.state.phase, VoicePhase.off);
 
       final track = _FakeTrack('audio');
-      request.complete(_FakeStream([track]));
+      final lateStream = _FakeStream([track]);
+      request.complete(lateStream);
       await enabling;
 
       expect(track.stopCount, 1);
+      expect(lateStream.disposeCount, 1);
       expect(
         sender.replacements.where((value) => identical(value, track)),
         isEmpty,
@@ -365,10 +375,12 @@ void main() {
       await session.dispose();
       final stateCount = states.length;
       final track = _FakeTrack('audio');
-      request.complete(_FakeStream([track]));
+      final lateStream = _FakeStream([track]);
+      request.complete(lateStream);
       await enabling;
 
       expect(track.stopCount, 1);
+      expect(lateStream.disposeCount, 1);
       expect(states, hasLength(stateCount));
       await session.enable();
       expect(userMedia.requests, hasLength(1));
@@ -426,9 +438,23 @@ void main() {
     expect(track.stopCount, 1);
   });
 
+  test('stream dispose failure does not block safe cleanup', () async {
+    final track = _FakeTrack('audio');
+    final stream = _FakeStream([track], failDispose: true);
+    userMedia.enqueueStream(stream);
+    await session.enable();
+
+    await session.disable();
+
+    expect(track.stopCount, 1);
+    expect(stream.disposeCount, 1);
+    expect(session.state.phase, VoicePhase.off);
+  });
+
   test('reset and dispose cleanup are idempotent', () async {
     final track = _FakeTrack('audio');
-    userMedia.enqueueStream(_FakeStream([track]));
+    final stream = _FakeStream([track]);
+    userMedia.enqueueStream(stream);
     await session.enable();
 
     await Future.wait([session.reset(), session.reset()]);
@@ -436,6 +462,7 @@ void main() {
 
     expect(sender.replacements.where((value) => value == null), hasLength(2));
     expect(track.stopCount, 1);
+    expect(stream.disposeCount, 1);
     expect(session.state.phase, VoicePhase.off);
   });
 }
@@ -531,9 +558,13 @@ class _FakeTrack implements MediaStreamTrack {
 }
 
 class _FakeStream extends MediaStream {
-  _FakeStream(this.tracks) : super('fake', 'local');
+  _FakeStream(this.tracks, {this.onDispose, this.failDispose = false})
+    : super('fake', 'local');
 
   final List<MediaStreamTrack> tracks;
+  final void Function()? onDispose;
+  final bool failDispose;
+  int disposeCount = 0;
 
   @override
   List<MediaStreamTrack> getTracks() => List.unmodifiable(tracks);
@@ -545,6 +576,13 @@ class _FakeStream extends MediaStream {
   @override
   List<MediaStreamTrack> getVideoTracks() =>
       tracks.where((track) => track.kind == 'video').toList();
+
+  @override
+  Future<void> dispose() async {
+    disposeCount += 1;
+    onDispose?.call();
+    if (failDispose) throw StateError('raw stream dispose failure');
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

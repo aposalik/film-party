@@ -30,6 +30,8 @@ class LocalVoiceSession {
   final void Function(VoiceState state) onState;
   final void Function() onFailure;
   final Set<MediaStreamTrack> _stoppedTracks = Set<MediaStreamTrack>.identity();
+  final Map<MediaStream, Future<void>> _streamCleanup =
+      Map<MediaStream, Future<void>>.identity();
   RTCRtpSender? _sender;
   MediaStream? _localStream;
   MediaStreamTrack? _localTrack;
@@ -299,10 +301,19 @@ class LocalVoiceSession {
     return stream;
   }
 
-  Future<void> _stopStream(MediaStream? stream) async {
-    if (stream == null) return;
+  Future<void> _stopStream(MediaStream? stream) {
+    if (stream == null) return Future<void>.value();
+    return _streamCleanup.putIfAbsent(stream, () => _cleanupStream(stream));
+  }
+
+  Future<void> _cleanupStream(MediaStream stream) async {
     for (final track in stream.getTracks()) {
       await _stopTrack(track);
+    }
+    try {
+      await stream.dispose();
+    } catch (_) {
+      // Track shutdown already made the stream safe to discard.
     }
   }
 
