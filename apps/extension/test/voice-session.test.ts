@@ -138,6 +138,34 @@ describe('VoiceSession', () => {
     });
   });
 
+  it('suppresses stale unavailable publication after ended attachment is disabled', async () => {
+    const attachment = deferred<void>();
+    const senderClear = deferred<void>();
+    const microphone = new FakeTrack('audio');
+    const microphoneTrack = microphone as unknown as MediaStreamTrack;
+    const stream = new FakeStream([microphone]);
+    const replaceTrack = vi.fn(async (track: MediaStreamTrack | null) => {
+      if (track === microphoneTrack) await attachment.promise;
+      if (track === null) await senderClear.promise;
+    });
+    const getUserMedia = vi.fn(async () => stream as unknown as MediaStream);
+    const { voice, states, statuses } = setup({ getUserMedia, replaceTrack });
+
+    const enabling = voice.enableHostMicrophone();
+    await flush();
+    microphone.end();
+    attachment.resolve();
+    await flush();
+    const disabling = voice.disableHostMicrophone();
+    senderClear.resolve();
+    await Promise.all([enabling, disabling]);
+
+    expect(voice.localPhase).toBe('off');
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+    expect(statuses.filter(({ localPhase }) => localPhase === 'unavailable')).toHaveLength(0);
+  });
+
   it('enables with audio processing constraints and keeps only the first audio track', async () => {
     const firstAudio = new FakeTrack('audio');
     const secondAudio = new FakeTrack('audio');
@@ -258,6 +286,31 @@ describe('VoiceSession', () => {
       localPhase: 'unavailable',
       error: 'Microphone became unavailable',
     });
+  });
+
+  it('suppresses stale unavailable publication when live ended cleanup is disposed', async () => {
+    const senderClear = deferred<void>();
+    const { voice, microphone, statuses } = setup({
+      replaceTrack: async (track) => {
+        if (track === null) await senderClear.promise;
+      },
+    });
+    await voice.enableHostMicrophone();
+    let disposeResolved = false;
+    microphone.stop.mockImplementation(() => {
+      expect(disposeResolved).toBe(false);
+    });
+
+    microphone.end();
+    await flush();
+    const disposing = voice.dispose();
+    senderClear.resolve();
+    await disposing;
+    disposeResolved = true;
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+    expect(statuses.filter(({ localPhase }) => localPhase === 'unavailable')).toHaveLength(0);
   });
 
   it('owns one remote source-gain-destination graph and safely replaces it', async () => {

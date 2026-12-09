@@ -33,6 +33,7 @@ export class VoiceSession {
   private generation = 0;
   private enablePromise: Promise<void> | null = null;
   private readonly activeEnableOperations = new Set<Promise<void>>();
+  private readonly activeTrackEndOperations = new Set<Promise<void>>();
   private cancellationClearPromise: Promise<void> | null = null;
   private disposePromise: Promise<void> | null = null;
   private readonly remoteClosePromises = new Set<Promise<void>>();
@@ -130,9 +131,10 @@ export class VoiceSession {
     ++this.generation;
     const stream = this.detachLocalStream();
     const pendingEnables = [...this.activeEnableOperations];
+    const pendingTrackEnds = [...this.activeTrackEndOperations];
     this.phase = 'off';
     const senderClear = this.beginSenderClear();
-    this.disposePromise = this.finishDispose(stream, pendingEnables, senderClear);
+    this.disposePromise = this.finishDispose(stream, pendingEnables, pendingTrackEnds, senderClear);
     return this.disposePromise;
   }
 
@@ -176,7 +178,10 @@ export class VoiceSession {
     let endedDuringAttach = track.readyState === 'ended';
     const ended = () => {
       if (this.localTrack !== track) endedDuringAttach = true;
-      void this.handleLocalTrackEnded(track);
+      const operation = this.handleLocalTrackEnded(track);
+      this.activeTrackEndOperations.add(operation);
+      const finishTrackEnd = () => this.activeTrackEndOperations.delete(operation);
+      void operation.then(finishTrackEnd, finishTrackEnd);
     };
     track.addEventListener('ended', ended);
 
@@ -211,9 +216,11 @@ export class VoiceSession {
       track.removeEventListener('ended', ended);
       await this.beginSenderClear();
       this.stopStream(stream);
-      this.phase = 'unavailable';
-      this.publishLocalState(VOICE_OFF);
-      this.publishStatus(MICROPHONE_UNAVAILABLE);
+      if (this.isCurrent(generation)) {
+        this.phase = 'unavailable';
+        this.publishLocalState(VOICE_OFF);
+        this.publishStatus(MICROPHONE_UNAVAILABLE);
+      }
       return;
     }
 
@@ -228,13 +235,15 @@ export class VoiceSession {
   private async handleLocalTrackEnded(track: MediaStreamTrack): Promise<void> {
     if (this.disposed || this.localTrack !== track) return;
 
-    ++this.generation;
+    const generation = ++this.generation;
     const stream = this.detachLocalStream();
     this.phase = 'unavailable';
     await this.beginSenderClear();
     this.stopStream(stream);
-    this.publishLocalState(VOICE_OFF);
-    this.publishStatus(MICROPHONE_UNAVAILABLE);
+    if (this.isCurrent(generation)) {
+      this.publishLocalState(VOICE_OFF);
+      this.publishStatus(MICROPHONE_UNAVAILABLE);
+    }
   }
 
   private detachLocalStream(): MediaStream | null {
@@ -290,10 +299,12 @@ export class VoiceSession {
   private async finishDispose(
     stream: MediaStream | null,
     pendingEnables: Promise<void>[],
+    pendingTrackEnds: Promise<void>[],
     senderClear: Promise<void>,
   ): Promise<void> {
     await senderClear;
     await Promise.all(pendingEnables);
+    await Promise.all(pendingTrackEnds);
     this.stopStream(stream);
     this.clearRemoteGraph();
     await Promise.all(this.remoteClosePromises);
