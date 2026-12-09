@@ -347,6 +347,43 @@ describe('VoiceSession', () => {
     expect(statuses.at(-1)?.localPhase).toBe('off');
   });
 
+  it('keeps a re-enabled sender attached after stale attachment cleanup', async () => {
+    const attachment = deferred<void>();
+    const senderClear = deferred<void>();
+    const firstTrack = new FakeTrack('audio');
+    const secondTrack = new FakeTrack('audio');
+    const firstStream = new FakeStream([firstTrack]);
+    const secondStream = new FakeStream([secondTrack]);
+    const firstMediaTrack = firstTrack as unknown as MediaStreamTrack;
+    const secondMediaTrack = secondTrack as unknown as MediaStreamTrack;
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(firstStream as unknown as MediaStream)
+      .mockResolvedValueOnce(secondStream as unknown as MediaStream);
+    const replaceTrack = vi.fn(async (track: MediaStreamTrack | null) => {
+      if (track === firstMediaTrack) await attachment.promise;
+      if (track === null) await senderClear.promise;
+    });
+    const { voice, replaceTrack: sender, states } = setup({ getUserMedia, replaceTrack });
+
+    const firstEnable = voice.enableHostMicrophone();
+    await flush();
+    const disabling = voice.disableHostMicrophone();
+    const secondEnable = voice.enableHostMicrophone();
+    await flush();
+
+    attachment.resolve();
+    await flush();
+    expect(firstTrack.stop).not.toHaveBeenCalled();
+    senderClear.resolve();
+    await Promise.all([firstEnable, disabling, secondEnable]);
+
+    expect(firstTrack.stop).toHaveBeenCalledOnce();
+    expect(sender).toHaveBeenLastCalledWith(secondMediaTrack);
+    expect(voice.localPhase).toBe('live');
+    expect(states.at(-1)).toEqual({ enabled: true, muted: false });
+  });
+
   it('cancels a pending enable so a subsequent enable owns the new request', async () => {
     const firstRequest = deferred<MediaStream>();
     const secondRequest = deferred<MediaStream>();
@@ -409,15 +446,21 @@ describe('VoiceSession', () => {
     expect(statuses.at(-1)?.localPhase).toBe('off');
   });
 
-  it('stops a late microphone stream after dispose and never publishes live', async () => {
+  it('stops a late microphone stream before pending dispose resolves', async () => {
     const request = deferred<MediaStream>();
     const getUserMedia = vi.fn(() => request.promise);
     const { voice, microphone, stream, states } = setup({ getUserMedia });
+    let disposeResolved = false;
+    microphone.stop.mockImplementation(() => {
+      expect(disposeResolved).toBe(false);
+    });
 
     const enabling = voice.enableHostMicrophone();
-    await voice.dispose();
+    const disposing = voice.dispose();
     request.resolve(stream as unknown as MediaStream);
     await enabling;
+    await disposing;
+    disposeResolved = true;
 
     expect(microphone.stop).toHaveBeenCalledOnce();
     expect(states).not.toContainEqual({ enabled: true, muted: false });

@@ -32,6 +32,8 @@ export class VoiceSession {
   private readonly stoppedTracks = new WeakSet<MediaStreamTrack>();
   private generation = 0;
   private enablePromise: Promise<void> | null = null;
+  private readonly activeEnableOperations = new Set<Promise<void>>();
+  private cancellationClearPromise: Promise<void> | null = null;
   private disposePromise: Promise<void> | null = null;
   private readonly remoteClosePromises = new Set<Promise<void>>();
   private senderQueue: Promise<void> = Promise.resolve();
@@ -75,14 +77,12 @@ export class VoiceSession {
 
     const operation = this.acquireAndAttachMicrophone(generation);
     this.enablePromise = operation;
-    void operation.then(
-      () => {
-        if (this.enablePromise === operation) this.enablePromise = null;
-      },
-      () => {
-        if (this.enablePromise === operation) this.enablePromise = null;
-      },
-    );
+    this.activeEnableOperations.add(operation);
+    const finishEnable = () => {
+      if (this.enablePromise === operation) this.enablePromise = null;
+      this.activeEnableOperations.delete(operation);
+    };
+    void operation.then(finishEnable, finishEnable);
     return operation;
   }
 
@@ -106,9 +106,10 @@ export class VoiceSession {
     const stream = this.detachLocalStream();
     const wasInactive = this.phase === 'off' && stream === null;
     this.phase = 'off';
+    const senderClear = wasInactive ? null : this.beginSenderClear();
 
-    if (!wasInactive) {
-      await this.replaceSenderTrack(null);
+    if (senderClear) {
+      await senderClear;
       this.stopStream(stream);
       this.publishLocalState(VOICE_OFF);
       this.publishStatus();
@@ -128,8 +129,10 @@ export class VoiceSession {
     this.disposed = true;
     ++this.generation;
     const stream = this.detachLocalStream();
+    const pendingEnables = [...this.activeEnableOperations];
     this.phase = 'off';
-    this.disposePromise = this.finishDispose(stream);
+    const senderClear = this.beginSenderClear();
+    this.disposePromise = this.finishDispose(stream, pendingEnables, senderClear);
     return this.disposePromise;
   }
 
@@ -153,6 +156,7 @@ export class VoiceSession {
     }
 
     if (!this.isCurrent(generation)) {
+      await this.awaitCancellationClear();
       this.stopStream(stream);
       return;
     }
@@ -193,7 +197,7 @@ export class VoiceSession {
 
     if (!attached || !this.isCurrent(generation)) {
       track.removeEventListener('ended', ended);
-      if (attached) await this.replaceSenderTrack(null);
+      await this.awaitCancellationClear();
       this.stopStream(stream);
       if (this.isCurrent(generation)) {
         this.phase = 'unavailable';
@@ -205,7 +209,7 @@ export class VoiceSession {
 
     if (endedDuringAttach || track.readyState === 'ended') {
       track.removeEventListener('ended', ended);
-      await this.replaceSenderTrack(null);
+      await this.beginSenderClear();
       this.stopStream(stream);
       this.phase = 'unavailable';
       this.publishLocalState(VOICE_OFF);
@@ -227,7 +231,7 @@ export class VoiceSession {
     ++this.generation;
     const stream = this.detachLocalStream();
     this.phase = 'unavailable';
-    await this.replaceSenderTrack(null);
+    await this.beginSenderClear();
     this.stopStream(stream);
     this.publishLocalState(VOICE_OFF);
     this.publishStatus(MICROPHONE_UNAVAILABLE);
@@ -254,6 +258,16 @@ export class VoiceSession {
     track.stop();
   }
 
+  private beginSenderClear(): Promise<void> {
+    const senderClear = this.replaceSenderTrack(null);
+    this.cancellationClearPromise = senderClear;
+    return senderClear;
+  }
+
+  private awaitCancellationClear(): Promise<void> {
+    return this.cancellationClearPromise ?? Promise.resolve();
+  }
+
   private replaceSenderTrack(track: MediaStreamTrack | null): Promise<void> {
     return this.queueSenderMutation(async () => {
       try {
@@ -273,8 +287,13 @@ export class VoiceSession {
     return result;
   }
 
-  private async finishDispose(stream: MediaStream | null): Promise<void> {
-    await this.replaceSenderTrack(null);
+  private async finishDispose(
+    stream: MediaStream | null,
+    pendingEnables: Promise<void>[],
+    senderClear: Promise<void>,
+  ): Promise<void> {
+    await senderClear;
+    await Promise.all(pendingEnables);
     this.stopStream(stream);
     this.clearRemoteGraph();
     await Promise.all(this.remoteClosePromises);
