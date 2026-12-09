@@ -379,6 +379,36 @@ describe('VoiceSession', () => {
     expect(states.at(-1)).toEqual({ enabled: true, muted: false });
   });
 
+  it('clears the sender before stopping a stream from cancelled attachment', async () => {
+    const attachment = deferred<void>();
+    const senderClear = deferred<void>();
+    const microphone = new FakeTrack('audio');
+    const microphoneTrack = microphone as unknown as MediaStreamTrack;
+    const stream = new FakeStream([microphone]);
+    const replaceTrack = vi.fn(async (track: MediaStreamTrack | null) => {
+      if (track === microphoneTrack) await attachment.promise;
+      if (track === null) await senderClear.promise;
+    });
+    const getUserMedia = vi.fn(async () => stream as unknown as MediaStream);
+    const { voice, states, statuses } = setup({ getUserMedia, replaceTrack });
+
+    const enabling = voice.enableHostMicrophone();
+    await flush();
+    const disabling = voice.disableHostMicrophone();
+    attachment.resolve();
+    await flush();
+
+    expect(replaceTrack).toHaveBeenLastCalledWith(null);
+    expect(microphone.stop).not.toHaveBeenCalled();
+
+    senderClear.resolve();
+    await Promise.all([enabling, disabling]);
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toEqual({ enabled: false, muted: false });
+    expect(statuses.at(-1)?.localPhase).toBe('off');
+  });
+
   it('stops a late microphone stream after dispose and never publishes live', async () => {
     const request = deferred<MediaStream>();
     const getUserMedia = vi.fn(() => request.promise);

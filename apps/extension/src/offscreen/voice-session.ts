@@ -193,6 +193,7 @@ export class VoiceSession {
 
     if (!attached || !this.isCurrent(generation)) {
       track.removeEventListener('ended', ended);
+      if (attached) await this.replaceSenderTrack(null);
       this.stopStream(stream);
       if (this.isCurrent(generation)) {
         this.phase = 'unavailable';
