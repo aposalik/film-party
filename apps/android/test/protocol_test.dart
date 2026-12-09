@@ -169,4 +169,43 @@ void main() {
       throwsA(isA<ProtocolException>()),
     );
   });
+
+  test('accepts canonical UTC voice.state timestamps', () {
+    for (final sentAt in [
+      '2026-12-08T00:00:00Z',
+      '2026-12-08T00:00:00.000Z',
+      '2026-12-08T23:59:59.123456789Z',
+      '2024-02-29T12:34:56.1Z',
+    ]) {
+      final event = decodeServerEvent({
+        ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+        'sentAt': sentAt,
+      });
+
+      expect(event.sentAt.isUtc, isTrue);
+    }
+  });
+
+  test('rejects non-canonical or impossible voice.state timestamps', () {
+    for (final sentAt in [
+      '2026-12-08',
+      '2026-02-30T00:00:00Z',
+      '2026-13-01T00:00:00Z',
+      '2026-12-08T00:00:00',
+      '2026-12-08T00:00:00+03:00',
+      '2026-12-08T00:00:00.Z',
+      '2026-12-08T24:00:00Z',
+      '2026-12-08T00:60:00Z',
+      '2026-12-08T00:00:60Z',
+    ]) {
+      expect(
+        () => decodeServerEvent({
+          ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+          'sentAt': sentAt,
+        }),
+        throwsA(isA<ProtocolException>()),
+        reason: sentAt,
+      );
+    }
+  });
 }

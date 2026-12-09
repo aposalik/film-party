@@ -298,10 +298,7 @@ VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
   }
 
   final eventId = _string(root, 'eventId');
-  final sentAt = DateTime.tryParse(_string(root, 'sentAt'));
-  if (sentAt == null) {
-    throw const ProtocolException('Invalid voice.state sentAt');
-  }
+  final sentAt = _parseVoiceSentAt(_string(root, 'sentAt'));
   final payload = _map(root, 'payload');
   if (!_hasExactKeys(payload, const {'from', 'enabled', 'muted'})) {
     throw const ProtocolException('Invalid voice.state payload');
@@ -325,6 +322,35 @@ VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
     state: VoiceState.fromWire(enabled: enabled, muted: muted),
   );
 }
+
+final RegExp _voiceUtcDateTime = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$',
+);
+
+DateTime _parseVoiceSentAt(String value) {
+  final match = _voiceUtcDateTime.firstMatch(value);
+  if (match == null) {
+    throw const ProtocolException('Invalid voice.state sentAt');
+  }
+
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  if (month < 1 || month > 12 || day < 1 || day > _daysInMonth(year, month)) {
+    throw const ProtocolException('Invalid voice.state sentAt');
+  }
+
+  return DateTime.parse(value);
+}
+
+int _daysInMonth(int year, int month) => switch (month) {
+  2 => _isLeapYear(year) ? 29 : 28,
+  4 || 6 || 9 || 11 => 30,
+  _ => 31,
+};
+
+bool _isLeapYear(int year) =>
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
 
 bool _hasExactKeys(Map<String, dynamic> value, Set<String> expected) =>
     value.length == expected.length && value.keys.every(expected.contains);
