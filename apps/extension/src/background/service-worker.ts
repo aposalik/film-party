@@ -1,5 +1,5 @@
 import { buildAndroidInviteUrl, normalizeBackendUrl } from '../protocol.js';
-import { matchesSessionNonce } from '../session-binding.js';
+import { dispatchSessionBoundControl } from '../session-binding.js';
 import type {
   CaptureEndedMessage,
   ConnectionStatusMessage,
@@ -79,16 +79,16 @@ async function sendToOffscreen(message: OffscreenMessage | FromContentMessage): 
 async function sendVoiceControlToExistingOffscreen(
   message: VoiceControlMessage,
 ): Promise<boolean> {
-  return lifecycleCommands.run(async () => {
-    await ensureSessionStateReady();
-    const generation = sessionState.capture();
-    if (!generation) return false;
-    const session = await sessionState.readMatching(generation, message.sessionNonce);
-    if (!session || !matchesSessionNonce(session.sessionNonce, message.sessionNonce)) return false;
-    if (!(await chrome.offscreen.hasDocument())) return false;
-    const response = (await chrome.runtime.sendMessage(message)) as { ok?: unknown } | undefined;
-    return response?.ok === true;
-  });
+  return dispatchSessionBoundControl(
+    message.sessionNonce,
+    async () => {
+      await ensureSessionStateReady();
+      const generation = sessionState.capture();
+      return generation ? sessionState.readMatching(generation, message.sessionNonce) : null;
+    },
+    () => chrome.offscreen.hasDocument(),
+    () => chrome.runtime.sendMessage(message) as Promise<{ ok?: unknown } | undefined>,
+  );
 }
 
 async function getSession(): Promise<SessionState | null> {
