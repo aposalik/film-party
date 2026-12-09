@@ -170,6 +170,39 @@ void main() {
     );
   });
 
+  test('accepts shared-schema UUID voice.state event ids', () {
+    for (final eventId in [
+      '7b8ed8af-a283-4ab8-b99b-fd813982f230',
+      '01890f47-e5d8-7cc2-98c4-dc0c0c07398f',
+    ]) {
+      final event = decodeServerEvent({
+        ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+        'eventId': eventId,
+      });
+
+      expect(event.eventId, eventId);
+    }
+  });
+
+  test('rejects malformed voice.state event ids', () {
+    for (final eventId in [
+      'plain-string',
+      '123e4567-e89b-42d3-a456-42661417400',
+      '123e4567-e89b-02d3-a456-426614174000',
+      '123e4567-e89b-92d3-a456-426614174000',
+      '123e4567-e89b-42d3-7456-426614174000',
+    ]) {
+      expect(
+        () => decodeServerEvent({
+          ...voiceEnvelope({'from': 'host', 'enabled': true, 'muted': false}),
+          'eventId': eventId,
+        }),
+        throwsA(isA<ProtocolException>()),
+        reason: eventId,
+      );
+    }
+  });
+
   test('accepts canonical UTC voice.state timestamps', () {
     for (final sentAt in [
       '2026-12-08T00:00:00Z',

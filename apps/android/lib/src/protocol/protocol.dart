@@ -297,7 +297,7 @@ VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
     throw const ProtocolException('Invalid voice.state envelope');
   }
 
-  final eventId = _string(root, 'eventId');
+  final eventId = _parseVoiceEventId(_string(root, 'eventId'));
   final sentAt = _parseVoiceSentAt(_string(root, 'sentAt'));
   final payload = _map(root, 'payload');
   if (!_hasExactKeys(payload, const {'from', 'enabled', 'muted'})) {
@@ -321,6 +321,21 @@ VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
     from: from,
     state: VoiceState.fromWire(enabled: enabled, muted: muted),
   );
+}
+
+final RegExp _sharedUuid = RegExp(
+  r'^(?:'
+  r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-'
+  r'[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
+  r'|00000000-0000-0000-0000-000000000000'
+  r'|ffffffff-ffff-ffff-ffff-ffffffffffff)$',
+);
+
+String _parseVoiceEventId(String value) {
+  if (!_sharedUuid.hasMatch(value)) {
+    throw const ProtocolException('Invalid voice.state eventId');
+  }
+  return value;
 }
 
 final RegExp _voiceUtcDateTime = RegExp(
