@@ -1,4 +1,5 @@
 import { buildAndroidInviteUrl, normalizeBackendUrl } from '../protocol.js';
+import { matchesSessionNonce } from '../session-binding.js';
 import type {
   CaptureEndedMessage,
   ConnectionStatusMessage,
@@ -78,10 +79,16 @@ async function sendToOffscreen(message: OffscreenMessage | FromContentMessage): 
 async function sendVoiceControlToExistingOffscreen(
   message: VoiceControlMessage,
 ): Promise<boolean> {
-  if (!(await getSession())) return false;
-  if (!(await chrome.offscreen.hasDocument())) return false;
-  const response = (await chrome.runtime.sendMessage(message)) as { ok?: unknown } | undefined;
-  return response?.ok === true;
+  return lifecycleCommands.run(async () => {
+    await ensureSessionStateReady();
+    const generation = sessionState.capture();
+    if (!generation) return false;
+    const session = await sessionState.readMatching(generation, message.sessionNonce);
+    if (!session || !matchesSessionNonce(session.sessionNonce, message.sessionNonce)) return false;
+    if (!(await chrome.offscreen.hasDocument())) return false;
+    const response = (await chrome.runtime.sendMessage(message)) as { ok?: unknown } | undefined;
+    return response?.ok === true;
+  });
 }
 
 async function getSession(): Promise<SessionState | null> {
@@ -338,24 +345,36 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   if (typed.type === 'SET_HOST_VOICE') {
-    const action = (message as { action?: unknown }).action;
+    const request = message as { action?: unknown; sessionNonce?: unknown };
+    const action = request.action;
+    const sessionNonce = request.sessionNonce;
     if (action !== 'enable' && action !== 'mute' && action !== 'unmute' && action !== 'disable') {
       sendResponse({ ok: false });
       return;
     }
-    sendVoiceControlToExistingOffscreen({ type: 'SET_HOST_VOICE', action })
+    if (typeof sessionNonce !== 'string') {
+      sendResponse({ ok: false });
+      return;
+    }
+    sendVoiceControlToExistingOffscreen({ type: 'SET_HOST_VOICE', action, sessionNonce })
       .then((ok) => sendResponse({ ok }))
       .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
   if (typed.type === 'SET_VIEWER_VOICE_VOLUME') {
-    const volume = (message as { volume?: unknown }).volume;
+    const request = message as { volume?: unknown; sessionNonce?: unknown };
+    const volume = request.volume;
+    const sessionNonce = request.sessionNonce;
     if (typeof volume !== 'number' || !Number.isFinite(volume) || volume < 0 || volume > 1) {
       sendResponse({ ok: false });
       return;
     }
-    sendVoiceControlToExistingOffscreen({ type: 'SET_VIEWER_VOICE_VOLUME', volume })
+    if (typeof sessionNonce !== 'string') {
+      sendResponse({ ok: false });
+      return;
+    }
+    sendVoiceControlToExistingOffscreen({ type: 'SET_VIEWER_VOICE_VOLUME', volume, sessionNonce })
       .then((ok) => sendResponse({ ok }))
       .catch(() => sendResponse({ ok: false }));
     return true;

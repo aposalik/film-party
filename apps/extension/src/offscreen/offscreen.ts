@@ -1,4 +1,5 @@
 import type { PlaybackState, ServerMessage, VoiceState } from '@watch-together/protocol';
+import { matchesSessionNonce } from '../session-binding.js';
 import {
   createEnvelope,
   parseServerMessage,
@@ -647,16 +648,18 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   } else if (typed.type === 'SET_HOST_VOICE') {
     const session = activeSession;
     acknowledgeAction(
-      session
+      session && matchesSessionNonce(session.sessionNonce, typed.sessionNonce)
         ? handleHostVoiceAction(session, typed.action)
-        : Promise.reject(new Error('No active session')),
+        : Promise.reject(new Error('Session is no longer active')),
       sendResponse,
     );
     return true;
   } else if (typed.type === 'SET_VIEWER_VOICE_VOLUME') {
     acknowledgeAction(
       Promise.resolve().then(() => {
-        if (!activeSession) throw new Error('No active session');
+        if (!activeSession || !matchesSessionNonce(activeSession.sessionNonce, typed.sessionNonce)) {
+          throw new Error('Session is no longer active');
+        }
         activeSession.voiceSession.setRemoteVolume(typed.volume);
       }),
       sendResponse,

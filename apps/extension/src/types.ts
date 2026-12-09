@@ -39,11 +39,13 @@ export type VoicePhase = 'off' | 'requesting' | 'live' | 'muted' | 'denied' | 'u
 
 export interface SetHostVoiceMessage {
   type: 'SET_HOST_VOICE';
+  sessionNonce: string;
   action: 'enable' | 'mute' | 'unmute' | 'disable';
 }
 
 export interface SetViewerVoiceVolumeMessage {
   type: 'SET_VIEWER_VOICE_VOLUME';
+  sessionNonce: string;
   volume: number;
 }
 

@@ -137,19 +137,26 @@ async function sendVoiceMessage(message: {
   type: 'SET_VIEWER_VOICE_VOLUME';
   volume: number;
 }): Promise<void> {
-  if (!currentSession || voiceActionPending) return;
+  const session = currentSession;
+  if (!session || voiceActionPending) return;
+  const sessionNonce = session.sessionNonce;
   voiceActionPending = true;
   voiceActionFailed = false;
-  renderVoice(currentSession);
+  renderVoice(session);
   try {
-    const response = await chrome.runtime.sendMessage(message) as { ok?: unknown } | undefined;
-    voiceActionFailed = response?.ok !== true;
+    const response = await chrome.runtime.sendMessage({ ...message, sessionNonce }) as { ok?: unknown } | undefined;
+    if (currentSession?.sessionNonce === sessionNonce) voiceActionFailed = response?.ok !== true;
   } catch {
-    voiceActionFailed = true;
+    if (currentSession?.sessionNonce === sessionNonce) voiceActionFailed = true;
   }
   await loadSession().catch(() => undefined);
   voiceActionPending = false;
-  if (currentSession) renderVoice(currentSession);
+  if (currentSession?.sessionNonce === sessionNonce) {
+    renderVoice(currentSession);
+  } else {
+    voiceActionFailed = false;
+    if (currentSession) renderVoice(currentSession);
+  }
 }
 
 void loadSession();
