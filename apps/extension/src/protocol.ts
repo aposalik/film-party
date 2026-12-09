@@ -14,6 +14,7 @@ const SERVER_MESSAGE_TYPES = new Set<ServerMessage['type']>([
   'signal.ice',
   'playback.command',
   'playback.state',
+  'voice.state',
   'chat.message',
   'room.ended',
   'error.protocol',

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAndroidInviteUrl,
   normalizeBackendUrl,
+  parseServerMessage,
   PlaybackStateSequencer,
 } from '../src/protocol.js';
 
@@ -30,6 +31,18 @@ describe('extension protocol helpers', () => {
     expect(() => normalizeBackendUrl('ws://localhost:3000')).toThrow(/HTTP/);
     expect(() => normalizeBackendUrl('https://user:pass@example.com')).toThrow(/credentials/);
     expect(() => normalizeBackendUrl('https://example.com?token=nope')).toThrow(/query/);
+  });
+
+  it('parses a server role-stamped voice state message', () => {
+    const message = {
+      protocolVersion: 1,
+      eventId: 'voice-state-1',
+      sentAt: '2026-12-09T05:00:00.000Z',
+      type: 'voice.state',
+      payload: { from: 'viewer', enabled: true, muted: false },
+    };
+
+    expect(parseServerMessage(JSON.stringify(message))).toEqual(message);
   });
 
   it('serializes rapid playback observations into exact sequential revisions', () => {
