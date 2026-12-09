@@ -291,6 +291,72 @@ void main() {
     expect(viewer.hostVoiceState.phase, VoicePhase.off);
   });
 
+  test(
+    'reset waits for stale replacement silence without restoring new track',
+    () async {
+      await viewer.dispose();
+      final deferredVolume = _DeferredVolumeRecorder();
+      viewer = WebRtcViewer(
+        peerFactory: (_, _) async => peer,
+        rendererBinding: renderer,
+        setTrackVolume: deferredVolume.call,
+      );
+      await viewer.initialize(const []);
+      final oldVoice = _FakeTrack('audio');
+      final newVoice = _FakeTrack('audio');
+      final states = <VoiceState>[];
+      final subscription = viewer.hostVoiceStates.listen(states.add);
+
+      final arrival = peer.emitTrack(
+        track: oldVoice,
+        transceiver: peer.addedTransceivers[2],
+      );
+      await _flushMicrotasks();
+      deferredVolume.completeNext();
+      await arrival;
+      final live = viewer.applyHostVoiceState(
+        VoiceState.fromWire(enabled: true, muted: false),
+      );
+      await _flushMicrotasks();
+      deferredVolume.completeNext();
+      await live;
+      states.clear();
+
+      final replacement = peer.emitTrack(
+        track: newVoice,
+        transceiver: peer.addedTransceivers[2],
+      );
+      await _flushMicrotasks();
+      expect(deferredVolume.valuesForTrack(oldVoice), [0.0, 1.0, 0.0]);
+
+      var resetSettled = false;
+      final reset = viewer.resetSession().then((_) => resetSettled = true);
+      await _flushMicrotasks();
+      expect(resetSettled, isFalse);
+
+      deferredVolume.completeNext();
+      await _flushMicrotasks();
+      expect(deferredVolume.valuesForTrack(newVoice), [0.0]);
+      expect(viewer.hostVoiceTrack, isNull);
+      expect(newVoice.onEnded, isNull);
+      expect(resetSettled, isFalse);
+
+      deferredVolume.completeNext();
+      await _flushMicrotasks();
+      expect(deferredVolume.valuesForTrack(oldVoice), [0.0, 1.0, 0.0, 0.0]);
+      expect(resetSettled, isFalse);
+
+      deferredVolume.completeNext();
+      await Future.wait([replacement, reset]);
+
+      expect(viewer.hostVoiceTrack, isNull);
+      expect(viewer.hostVoiceState.phase, VoicePhase.off);
+      expect(states.map((state) => state.phase).toList(), [VoicePhase.off]);
+      expect(peer.closed, isTrue);
+      await subscription.cancel();
+    },
+  );
+
   test('volume plugin failure becomes generic unavailable state', () async {
     volume.fail = true;
     final failures = <void>[];
@@ -446,12 +512,14 @@ Future<void> _flushMicrotasks() async {
 
 class _DeferredVolumeRecorder {
   final values = <double>[];
+  final tracks = <MediaStreamTrack>[];
   final _pending = <Completer<void>>[];
   int active = 0;
   int maxActive = 0;
 
   Future<void> call(double value, MediaStreamTrack track) async {
     values.add(value);
+    tracks.add(track);
     active += 1;
     if (active > maxActive) maxActive = active;
     final pending = Completer<void>();
@@ -463,6 +531,11 @@ class _DeferredVolumeRecorder {
   void completeNext() {
     _pending.firstWhere((value) => !value.isCompleted).complete();
   }
+
+  List<double> valuesForTrack(MediaStreamTrack track) => [
+    for (var index = 0; index < values.length; index += 1)
+      if (identical(tracks[index], track)) values[index],
+  ];
 }
 
 class _VolumeRecorder {

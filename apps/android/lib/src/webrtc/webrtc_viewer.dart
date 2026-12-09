@@ -61,8 +61,10 @@ class WebRtcViewer {
   MediaStreamTrack? _hostVoiceTrack;
   final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
   final SerialOperationQueue _remoteVolumeQueue = SerialOperationQueue();
+  final Set<Future<void>> _hostTrackRoutes = {};
   Future<void>? _resetPromise;
   Future<void>? _disposePromise;
+  int _peerGeneration = 0;
   bool _resetting = false;
   bool _disposed = false;
 
@@ -87,6 +89,7 @@ class WebRtcViewer {
   Future<void> initialize(List<IceServerConfig> turnServers) async {
     if (_disposed) throw StateError('WebRTC viewer is disposed');
     await resetSession();
+    final peerGeneration = ++_peerGeneration;
     if (!_rendererInitialized) {
       await _rendererBinding.initialize();
       _rendererInitialized = true;
@@ -129,13 +132,23 @@ class WebRtcViewer {
         ),
       );
     };
-    peer.onTrack = _handleTrack;
+    peer.onTrack = (event) => _routeTrack(event, peerGeneration);
     peer.onConnectionState = (state) => _connectionStates.add(state.name);
     peer.onIceConnectionState = (state) => _iceStates.add(state.name);
   }
 
-  Future<void> _handleTrack(RTCTrackEvent event) async {
-    if (_disposed || _resetting) return;
+  Future<void> _routeTrack(RTCTrackEvent event, int generation) async {
+    final operation = _handleTrack(event, generation);
+    _hostTrackRoutes.add(operation);
+    try {
+      await operation;
+    } finally {
+      _hostTrackRoutes.remove(operation);
+    }
+  }
+
+  Future<void> _handleTrack(RTCTrackEvent event, int generation) async {
+    if (!_isPeerGenerationCurrent(generation)) return;
     if (_matches(event, _movieVideoTransceiver)) {
       if (event.track.kind == 'video' && event.streams.isNotEmpty) {
         _rendererBinding.setStream(event.streams.first);
@@ -146,7 +159,7 @@ class WebRtcViewer {
         event.track.kind != 'audio') {
       return;
     }
-    await _replaceHostVoiceTrack(event.track);
+    await _replaceHostVoiceTrack(event.track, generation);
   }
 
   bool _matches(RTCTrackEvent event, RTCRtpTransceiver? reserved) {
@@ -161,23 +174,49 @@ class WebRtcViewer {
     return eventReceiver != null && eventReceiver == reservedReceiver;
   }
 
-  Future<void> _replaceHostVoiceTrack(MediaStreamTrack track) async {
+  Future<void> _replaceHostVoiceTrack(
+    MediaStreamTrack track,
+    int generation,
+  ) async {
+    if (!_isPeerGenerationCurrent(generation)) {
+      await _queueHostVoiceVolume(track, 0.0);
+      return;
+    }
     final oldTrack = _hostVoiceTrack;
     if (identical(oldTrack, track)) {
-      await _applyHostVoiceVolume();
+      await _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
+      if (!_isPeerGenerationCurrent(generation)) {
+        await _queueHostVoiceVolume(track, 0.0);
+      }
       return;
     }
     if (oldTrack != null) {
       oldTrack.onEnded = null;
       await _queueHostVoiceVolume(oldTrack, 0.0);
+      if (!_isPeerGenerationCurrent(generation)) {
+        await _queueHostVoiceVolume(track, 0.0);
+        return;
+      }
+    }
+    if (!_isPeerGenerationCurrent(generation)) {
+      await _queueHostVoiceVolume(track, 0.0);
+      return;
     }
     _hostVoiceTrack = track;
     track.onEnded = () {
-      if (!identical(_hostVoiceTrack, track)) return;
+      if (!_isPeerGenerationCurrent(generation) ||
+          !identical(_hostVoiceTrack, track)) {
+        return;
+      }
       _hostVoiceTrack = null;
       _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
     };
-    await _applyHostVoiceVolume();
+    await _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
+    if (!_isPeerGenerationCurrent(generation)) {
+      if (identical(_hostVoiceTrack, track)) _hostVoiceTrack = null;
+      track.onEnded = null;
+      await _queueHostVoiceVolume(track, 0.0);
+    }
   }
 
   Future<void> enableMicrophone() =>
@@ -273,7 +312,9 @@ class WebRtcViewer {
     final pending = _resetPromise;
     if (pending != null) return pending;
     _resetting = true;
-    final operation = _resetSession();
+    ++_peerGeneration;
+    final routes = _hostTrackRoutes.toList(growable: false);
+    final operation = _resetSession(routes);
     _resetPromise = operation;
     void finish() {
       if (identical(_resetPromise, operation)) {
@@ -286,8 +327,9 @@ class WebRtcViewer {
     return operation;
   }
 
-  Future<void> _resetSession() async {
+  Future<void> _resetSession(List<Future<void>> staleRoutes) async {
     onLocalIce = null;
+    _peer?.onTrack = null;
     _pendingRemoteIce.clear();
     _remoteDescriptionSet = false;
     final hostVoiceTrack = _hostVoiceTrack;
@@ -304,6 +346,13 @@ class WebRtcViewer {
       _hostVoiceVolumes.add(_hostVoiceSettings.selectedVolume);
     }
     await _localVoice.reset();
+    for (final route in staleRoutes) {
+      try {
+        await route;
+      } catch (_) {
+        _publishStateFailure();
+      }
+    }
     _localVoice.bindSender(null);
     _viewerVoiceSender = null;
     _viewerVoiceTransceiver = null;
@@ -320,6 +369,9 @@ class WebRtcViewer {
       await peer.dispose();
     }
   }
+
+  bool _isPeerGenerationCurrent(int generation) =>
+      !_disposed && !_resetting && _peerGeneration == generation;
 
   String? _nonEmpty(String? value) =>
       value == null || value.isEmpty ? null : value;
