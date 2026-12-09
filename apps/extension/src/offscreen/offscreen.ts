@@ -18,6 +18,13 @@ import type {
   TurnCredentials,
   VoiceStatusMessage,
 } from '../types.js';
+import {
+  OrderedCurrentWork,
+  resetVoiceAfterPeerReplacement,
+  settleWithin,
+  shutdownSessionResources,
+  VOICE_CLEANUP_TIMEOUT_MS,
+} from './lifecycle-coordination.js';
 import { VoiceSession } from './voice-session.js';
 
 const VOICE_OFF: VoiceState = { enabled: false, muted: false };
@@ -39,6 +46,7 @@ interface Session {
   retryTimer: number | null;
   peerReplacement: Promise<void> | null;
   localVoiceState: VoiceState;
+  serverMessages: OrderedCurrentWork<PeerIdentity>;
 }
 
 interface PeerResources {
@@ -48,7 +56,25 @@ interface PeerResources {
   viewerVoiceTransceiver: RTCRtpTransceiver;
 }
 
+interface PeerIdentity {
+  pc: RTCPeerConnection;
+  voiceSession: VoiceSession;
+}
+
 let activeSession: Session | null = null;
+
+function capturePeer(session: Session): PeerIdentity {
+  return { pc: session.pc, voiceSession: session.voiceSession };
+}
+
+function isCurrentPeer(session: Session, peer: PeerIdentity): boolean {
+  return (
+    activeSession === session &&
+    !session.stopped &&
+    session.pc === peer.pc &&
+    session.voiceSession === peer.voiceSession
+  );
+}
 
 function notifyStatus(
   status: ConnectionStatusMessage['status'],
@@ -216,13 +242,16 @@ function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void
   const oldPeer = session.pc;
   const oldVoiceSession = session.voiceSession;
   const replacement = (async () => {
-    await oldVoiceSession.dispose();
+    const voiceCleanup = oldVoiceSession.dispose();
     oldPeer.close();
+    await settleWithin(voiceCleanup, VOICE_CLEANUP_TIMEOUT_MS);
     if (activeSession !== session || session.stopped) return;
 
     session.remoteIce = [];
     session.negotiating = false;
     Object.assign(session, createPeer(session, iceServers));
+    resetVoiceAfterPeerReplacement(session, notifyVoiceStatus);
+    if (session.authenticated && session.viewerConnected) sendLocalVoiceState(session);
   })();
   session.peerReplacement = replacement;
   const clearReplacement = () => {
@@ -247,6 +276,7 @@ function sendLocalVoiceState(session: Session): void {
     activeSession !== session ||
     session.stopped ||
     !session.authenticated ||
+    !session.viewerConnected ||
     session.ws.readyState !== WebSocket.OPEN
   ) {
     return;
@@ -279,16 +309,22 @@ async function negotiate(session: Session): Promise<void> {
   }
   if (session.pc.signalingState !== 'stable') return;
 
+  const peer = capturePeer(session);
   session.negotiating = true;
   notifyStatus('negotiating');
   try {
-    await configureVideoSender(session.pc);
-    const offer = await session.pc.createOffer();
-    await session.pc.setLocalDescription(offer);
+    await configureVideoSender(peer.pc);
+    if (!isCurrentPeer(session, peer)) return;
+    const offer = await peer.pc.createOffer();
+    if (!isCurrentPeer(session, peer)) return;
+    await peer.pc.setLocalDescription(offer);
+    if (!isCurrentPeer(session, peer)) return;
     sendClient(session, 'signal.offer', { sdp: offer.sdp ?? '' });
   } catch {
-    session.negotiating = false;
-    notifyStatus('error', 'Unable to create WebRTC offer');
+    if (isCurrentPeer(session, peer)) {
+      session.negotiating = false;
+      notifyStatus('error', 'Unable to create WebRTC offer');
+    }
   }
 }
 
@@ -305,28 +341,38 @@ function scheduleNegotiationRetry(session: Session): void {
 
 async function applyRemoteAnswer(
   session: Session,
+  peer: PeerIdentity,
   payload: Extract<ServerMessage, { type: 'signal.answer' }>['payload'],
+  isCurrent: () => boolean,
 ): Promise<void> {
-  await session.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+  if (!isCurrent()) return;
+  await peer.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+  if (!isCurrent()) return;
   session.negotiating = false;
   for (const candidate of session.remoteIce.splice(0)) {
-    await session.pc.addIceCandidate(candidate);
+    if (!isCurrent()) return;
+    await peer.pc.addIceCandidate(candidate);
+    if (!isCurrent()) return;
   }
 }
 
 async function applyRemoteIce(
   session: Session,
+  peer: PeerIdentity,
   payload: Extract<ServerMessage, { type: 'signal.ice' }>['payload'],
+  isCurrent: () => boolean,
 ): Promise<void> {
   const candidate: RTCIceCandidateInit = {
     candidate: payload.candidate,
     sdpMid: payload.sdpMid,
     sdpMLineIndex: payload.sdpMLineIndex,
   };
-  if (!session.pc.remoteDescription) {
+  if (!isCurrent()) return;
+  if (!peer.pc.remoteDescription) {
     session.remoteIce.push(candidate);
   } else {
-    await session.pc.addIceCandidate(candidate);
+    await peer.pc.addIceCandidate(candidate);
+    if (!isCurrent()) return;
   }
 }
 
@@ -341,7 +387,10 @@ async function handleServerMessage(
   session: Session,
   message: ServerMessage,
   iceServers: RTCIceServer[],
+  peer: PeerIdentity,
+  isCurrent: () => boolean,
 ): Promise<void> {
+  if (activeSession !== session || session.stopped) return;
   switch (message.type) {
     case 'session.authenticated':
       session.authenticated = true;
@@ -363,10 +412,10 @@ async function handleServerMessage(
       return;
     }
     case 'signal.answer':
-      await applyRemoteAnswer(session, message.payload);
+      await applyRemoteAnswer(session, peer, message.payload, isCurrent);
       return;
     case 'signal.ice':
-      await applyRemoteIce(session, message.payload);
+      await applyRemoteIce(session, peer, message.payload, isCurrent);
       return;
     case 'playback.command':
       await chrome.runtime.sendMessage({
@@ -379,8 +428,8 @@ async function handleServerMessage(
       sendPlaybackState(session, session.sequencer.acknowledge(message.payload));
       return;
     case 'voice.state':
-      if (message.payload.from === 'viewer') {
-        session.voiceSession.applyRemoteState(message.payload);
+      if (message.payload.from === 'viewer' && isCurrent()) {
+        peer.voiceSession.applyRemoteState(message.payload);
       }
       return;
     case 'error.protocol':
@@ -420,8 +469,10 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
     retryTimer: null,
     peerReplacement: null,
     localVoiceState: { ...VOICE_OFF },
+    serverMessages: null as unknown as OrderedCurrentWork<PeerIdentity>,
   });
   Object.assign(session, createPeer(session, iceServers));
+  session.serverMessages = new OrderedCurrentWork((peer) => isCurrentPeer(session, peer));
 
   const wsUrl = new URL(
     `/v1/rooms/${encodeURIComponent(message.roomId)}/socket`,
@@ -448,9 +499,18 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
     if (activeSession !== session) return;
     try {
       const parsed = parseServerMessage(event.data);
-      void handleServerMessage(session, parsed, iceServers).catch(() => {
-        notifyStatus('error', 'Invalid signaling transition');
-      });
+      const peer = capturePeer(session);
+      void session.serverMessages
+        .enqueue(
+          peer,
+          (isCurrent) => handleServerMessage(session, parsed, iceServers, peer, isCurrent),
+          false,
+        )
+        .catch(() => {
+          if (isCurrentPeer(session, peer)) {
+            notifyStatus('error', 'Invalid signaling transition');
+          }
+        });
     } catch {
       notifyStatus('error', 'Invalid server message');
     }
@@ -471,14 +531,21 @@ async function stopSession(notify = true): Promise<void> {
   activeSession = null;
   session.stopped = true;
   if (session.retryTimer !== null) window.clearTimeout(session.retryTimer);
-  await session.voiceSession.dispose().catch(() => undefined);
-  for (const track of session.stream.getTracks()) track.stop();
-  if (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING) {
-    session.ws.close(1000, 'Session ended');
-  }
-  session.pc.close();
-  if (session.audioContext) await session.audioContext.close().catch(() => undefined);
+  const cleanup = shutdownSessionResources({
+    disposeVoice: () => session.voiceSession.dispose(),
+    stopMovieTracks: () => {
+      for (const track of session.stream.getTracks()) track.stop();
+    },
+    closeSocket: () => {
+      if (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING) {
+        session.ws.close(1000, 'Session ended');
+      }
+    },
+    closePeer: () => session.pc.close(),
+    closeAudio: () => session.audioContext?.close() ?? Promise.resolve(),
+  });
   if (notify) notifyStatus('disconnected');
+  await cleanup;
 }
 
 async function handleHostVoiceAction(
