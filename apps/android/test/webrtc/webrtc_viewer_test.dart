@@ -365,6 +365,7 @@ void main() {
     final voice = _FakeTrack('audio');
 
     await peer.emitTrack(track: voice, transceiver: peer.addedTransceivers[2]);
+    await _flushMicrotasks();
 
     expect(viewer.hostVoiceState.phase, VoicePhase.unavailable);
     expect(failures, hasLength(1));
