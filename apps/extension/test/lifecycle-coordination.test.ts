@@ -3,6 +3,7 @@ import {
   OrderedCurrentWork,
   recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
+  schedulePeerRetry,
   shutdownSessionResources,
   VOICE_CLEANUP_TIMEOUT_MS,
   type TimeoutScheduler,
@@ -23,6 +24,27 @@ async function flush(): Promise<void> {
 }
 
 describe('offscreen lifecycle coordination', () => {
+  it('does not fire a retry after its peer identity becomes stale', () => {
+    const callbacks: Array<() => void> = [];
+    const peerA = { id: 'peer-a' };
+    const peerB = { id: 'peer-b' };
+    let currentPeer = peerA;
+    const retry = vi.fn();
+    const schedule = (callback: () => void) => {
+      callbacks.push(callback);
+      return callbacks.length;
+    };
+
+    schedulePeerRetry(peerA, (peer) => peer === currentPeer, schedule, 750, retry);
+    currentPeer = peerB;
+    callbacks[0]?.();
+    expect(retry).not.toHaveBeenCalled();
+
+    schedulePeerRetry(peerB, (peer) => peer === currentPeer, schedule, 750, retry);
+    callbacks[1]?.();
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
   it('preserves wire order and skips queued work for a stale peer identity', async () => {
     const firstPeer = { id: 'first' };
     const replacementPeer = { id: 'replacement' };

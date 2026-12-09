@@ -23,6 +23,7 @@ import {
   OrderedCurrentWork,
   recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
+  schedulePeerRetry,
   settleWithin,
   shutdownSessionResources,
   VOICE_CLEANUP_TIMEOUT_MS,
@@ -256,6 +257,10 @@ function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources
 function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void> {
   if (session.peerReplacement) return session.peerReplacement;
 
+  if (session.retryTimer !== null) {
+    window.clearTimeout(session.retryTimer);
+    session.retryTimer = null;
+  }
   const oldPeer = session.pc;
   const oldVoiceSession = session.voiceSession;
   const replacement = (async () => {
@@ -356,13 +361,21 @@ function scheduleNegotiationRetry(session: Session): void {
     return;
   }
   session.negotiationRetries += 1;
-  session.retryTimer = window.setTimeout(() => {
-    session.retryTimer = null;
-    if (activeSession === session) {
+  const peer = capturePeer(session);
+  let retryHandle: number;
+  retryHandle = schedulePeerRetry(
+    peer,
+    (candidate) => isCurrentPeer(session, candidate),
+    (callback, delayMs) => window.setTimeout(callback, delayMs),
+    750,
+    () => {
+      if (session.retryTimer !== retryHandle) return;
+      session.retryTimer = null;
       session.negotiating = false;
       void negotiate(session);
-    }
-  }, 750);
+    },
+  ) as number;
+  session.retryTimer = retryHandle;
 }
 
 async function applyRemoteAnswer(

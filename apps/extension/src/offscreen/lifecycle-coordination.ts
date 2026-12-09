@@ -16,6 +16,18 @@ export interface TimeoutScheduler {
   clear(handle: unknown): void;
 }
 
+export function schedulePeerRetry<Identity>(
+  identity: Identity,
+  isCurrent: (identity: Identity) => boolean,
+  schedule: (callback: () => void, delayMs: number) => unknown,
+  delayMs: number,
+  retry: () => void,
+): unknown {
+  return schedule(() => {
+    if (isCurrent(identity)) retry();
+  }, delayMs);
+}
+
 const DEFAULT_TIMEOUT_SCHEDULER: TimeoutScheduler = {
   set: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
   clear: (handle) => globalThis.clearTimeout(handle as number),
