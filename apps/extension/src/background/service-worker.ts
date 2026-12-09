@@ -14,6 +14,7 @@ import type {
   VoiceStatusMessage,
 } from '../types.js';
 import {
+  SerializedOperations,
   SessionStateCoordinator,
   type SessionGeneration,
 } from './session-state-coordinator.js';
@@ -45,8 +46,12 @@ const sessionState = new SessionStateCoordinator(
   },
   () => notifyPopup(),
 );
-const sessionStateReady = sessionState.hydrate();
+const lifecycleCommands = new SerializedOperations();
 let offscreenMessageQueue: Promise<void> = Promise.resolve();
+
+async function ensureSessionStateReady(): Promise<void> {
+  await sessionState.ensureHydrated();
+}
 
 async function ensureOffscreenDocument(): Promise<void> {
   if (await chrome.offscreen.hasDocument()) return;
@@ -80,7 +85,7 @@ async function sendVoiceControlToExistingOffscreen(
 }
 
 async function getSession(): Promise<SessionState | null> {
-  await sessionStateReady;
+  await ensureSessionStateReady();
   return sessionState.readLatest();
 }
 
@@ -134,15 +139,15 @@ async function getTabStreamId(tabId: number): Promise<string> {
 }
 
 async function startCapture(tabId: number, rawBackendUrl: string): Promise<SessionState> {
-  await sessionStateReady;
+  await ensureSessionStateReady();
   const backendUrl = normalizeBackendUrl(rawBackendUrl);
   const originPattern = `${new URL(backendUrl).origin}/*`;
   if (!(await chrome.permissions.contains({ origins: [originPattern] }))) {
     throw new Error('Backend origin permission was not granted');
   }
 
-  const existing = await getSession();
-  if (existing) await stopCapture(true);
+  const existingGeneration = sessionState.capture();
+  if (existingGeneration) await stopCapture(true, existingGeneration);
 
   const createResponse = await fetch(`${backendUrl}/v1/rooms`, { method: 'POST' });
   if (!createResponse.ok) throw new Error(`Room creation failed (${createResponse.status})`);
@@ -150,6 +155,7 @@ async function startCapture(tabId: number, rawBackendUrl: string): Promise<Sessi
 
   const provisional: SessionState = {
     roomId: room.roomId,
+    sessionNonce: crypto.randomUUID(),
     hostToken: room.hostToken,
     inviteUrl: room.inviteUrl,
     androidInviteUrl: buildAndroidInviteUrl(room.inviteUrl, backendUrl),
@@ -176,6 +182,7 @@ async function startCapture(tabId: number, rawBackendUrl: string): Promise<Sessi
     }
     await chrome.runtime.sendMessage({
       type: 'START_CAPTURE',
+      sessionNonce: provisional.sessionNonce,
       streamId,
       roomId: room.roomId,
       hostToken: room.hostToken,
@@ -197,21 +204,26 @@ async function startCapture(tabId: number, rawBackendUrl: string): Promise<Sessi
 async function stopCapture(
   endActiveRoom: boolean,
   expectedGeneration?: SessionGeneration,
+  expectedNonce?: string,
 ): Promise<void> {
-  await sessionStateReady;
+  await ensureSessionStateReady();
+  const expected = expectedGeneration ?? sessionState.capture();
+  const session = expected ? await sessionState.read(expected) : null;
+  if (expectedNonce !== undefined && session?.sessionNonce !== expectedNonce) return;
   const invalidation = sessionState.invalidate(expectedGeneration);
   if (!invalidation) return;
-  const sessionPromise = sessionState.readLatest();
   await chrome.offscreen
     .hasDocument()
     .then(async (hasDocument) => {
-      if (hasDocument) {
-        await chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' } satisfies OffscreenMessage);
+      if (hasDocument && session) {
+        await chrome.runtime.sendMessage({
+          type: 'STOP_CAPTURE',
+          sessionNonce: session.sessionNonce,
+        } satisfies OffscreenMessage);
       }
     })
     .catch(() => undefined);
   await closeOffscreenDocument().catch(() => undefined);
-  const session = await sessionPromise;
   if (session && endActiveRoom) await endRoom(session);
   await sessionState.removeInvalidated(invalidation);
 }
@@ -220,38 +232,58 @@ async function handleOffscreenMessage(
   message: FromOffscreenMessage,
   generation: SessionGeneration,
 ): Promise<void> {
+  const sessionNonce = message.sessionNonce;
   if (message.type === 'CONNECTION_STATUS') {
-    await sessionState.merge(generation, (session) => ({ ...session, lastStatus: message }));
+    const status: ConnectionStatusMessage = {
+      type: 'CONNECTION_STATUS',
+      status: message.status,
+      ...(message.error === undefined ? {} : { error: message.error }),
+    };
+    await sessionState.mergeMatching(generation, sessionNonce, (session) => ({
+      ...session,
+      lastStatus: status,
+    }));
     return;
   }
   if (message.type === 'PLAYBACK_STATE') {
-    await sessionState.merge(generation, (session) => ({
+    await sessionState.mergeMatching(generation, sessionNonce, (session) => ({
       ...session,
       lastPlayback: message.state,
     }));
     return;
   }
   if (message.type === 'VOICE_STATUS') {
-    await sessionState.merge(generation, (session) => ({ ...session, lastVoice: message }));
+    const status: VoiceStatusMessage = {
+      type: 'VOICE_STATUS',
+      localPhase: message.localPhase,
+      remoteEnabled: message.remoteEnabled,
+      remoteMuted: message.remoteMuted,
+      remoteVolume: message.remoteVolume,
+      ...(message.error === undefined ? {} : { error: message.error }),
+    };
+    await sessionState.mergeMatching(generation, sessionNonce, (session) => ({
+      ...session,
+      lastVoice: status,
+    }));
     return;
   }
   if (message.type === 'PLAYBACK_COMMAND') {
-    const session = await sessionState.read(generation);
+    const session = await sessionState.readMatching(generation, sessionNonce);
     if (!session) return;
-    await chrome.tabs.sendMessage(session.captureTabId, message satisfies PlaybackCommandMessage).catch(
-      () => undefined,
-    );
+    const command: PlaybackCommandMessage = { type: 'PLAYBACK_COMMAND', command: message.command };
+    await chrome.tabs.sendMessage(session.captureTabId, command).catch(() => undefined);
     return;
   }
   if (message.type === 'CAPTURE_ENDED') {
-    await stopCapture(true, generation);
+    await lifecycleCommands.run(() => stopCapture(true, generation, sessionNonce));
   }
 }
 
 function enqueueOffscreenMessage(message: FromOffscreenMessage): void {
+  if (typeof message.sessionNonce !== 'string') return;
   const receivedGeneration = sessionState.currentGeneration;
   const handling = offscreenMessageQueue.then(async () => {
-    await sessionStateReady;
+    await ensureSessionStateReady();
     const generation = sessionState.capture(receivedGeneration);
     if (generation) await handleOffscreenMessage(message, generation);
   });
@@ -283,7 +315,8 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       sendResponse({ ok: false, error: 'Invalid start request' } satisfies StartSharingResponse);
       return;
     }
-    startCapture(request.tabId as number, request.backendUrl)
+    lifecycleCommands
+      .run(() => startCapture(request.tabId as number, request.backendUrl as string))
       .then((session) =>
         sendResponse({ ok: true, inviteUrl: session.androidInviteUrl } satisfies StartSharingResponse),
       )
@@ -297,7 +330,8 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
 
   if (typed.type === 'STOP_SHARING') {
-    stopCapture(true)
+    lifecycleCommands
+      .run(() => stopCapture(true))
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
     return true;
@@ -329,10 +363,15 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  getSession()
-    .then((session) => {
-      if (session?.captureTabId === tabId) return stopCapture(true);
-      return undefined;
+  void lifecycleCommands
+    .run(async () => {
+      await ensureSessionStateReady();
+      const generation = sessionState.capture();
+      if (!generation) return;
+      const session = await sessionState.read(generation);
+      if (session?.captureTabId === tabId) {
+        await stopCapture(true, generation, session.sessionNonce);
+      }
     })
     .catch(() => undefined);
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   OrderedCurrentWork,
+  recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
   shutdownSessionResources,
   VOICE_CLEANUP_TIMEOUT_MS,
@@ -65,14 +66,13 @@ describe('offscreen lifecycle coordination', () => {
     expect(VOICE_CLEANUP_TIMEOUT_MS).toBeLessThanOrEqual(2_000);
 
     const voiceCleanup = deferred<void>();
+    const audioCleanup = deferred<void>();
     const events: string[] = [];
-    let fireTimeout: () => void = () => {
-      throw new Error('Timeout was not scheduled');
-    };
+    const timeouts: Array<() => void> = [];
     const scheduler: TimeoutScheduler = {
       set: (callback) => {
-        fireTimeout = callback;
-        return 1;
+        timeouts.push(callback);
+        return timeouts.length;
       },
       clear: vi.fn(),
     };
@@ -88,7 +88,7 @@ describe('offscreen lifecycle coordination', () => {
         closePeer: () => events.push('peer:close'),
         closeAudio: () => {
           events.push('audio:begin');
-          return Promise.resolve();
+          return audioCleanup.promise;
         },
       },
       scheduler,
@@ -103,12 +103,39 @@ describe('offscreen lifecycle coordination', () => {
       'audio:begin',
     ]);
 
-    fireTimeout?.();
+    expect(timeouts).toHaveLength(2);
+    for (const timeout of timeouts) timeout();
     await shutdown;
     expect(events.at(-1)).toBe('ack');
 
-    voiceCleanup.reject(new Error('late cleanup failure'));
+    voiceCleanup.reject(new Error('late voice cleanup failure'));
+    audioCleanup.reject(new Error('late audio cleanup failure'));
     await flush();
+  });
+
+  it('recovers negotiation only when the failed peer is still current', () => {
+    const clearNegotiating = vi.fn();
+    const scheduleRetry = vi.fn();
+    const notifyFailure = vi.fn();
+
+    expect(recoverCurrentNegotiationFailure(
+      () => true,
+      { clearNegotiating, scheduleRetry, notifyFailure },
+    )).toBe(true);
+    expect(clearNegotiating).toHaveBeenCalledOnce();
+    expect(scheduleRetry).toHaveBeenCalledOnce();
+    expect(notifyFailure).toHaveBeenCalledOnce();
+
+    clearNegotiating.mockClear();
+    scheduleRetry.mockClear();
+    notifyFailure.mockClear();
+    expect(recoverCurrentNegotiationFailure(
+      () => false,
+      { clearNegotiating, scheduleRetry, notifyFailure },
+    )).toBe(false);
+    expect(clearNegotiating).not.toHaveBeenCalled();
+    expect(scheduleRetry).not.toHaveBeenCalled();
+    expect(notifyFailure).not.toHaveBeenCalled();
   });
 
   it('publishes canonical all-off voice state for a replacement peer', () => {

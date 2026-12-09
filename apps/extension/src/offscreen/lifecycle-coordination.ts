@@ -99,8 +99,23 @@ export async function shutdownSessionResources(
 
   await Promise.all([
     settleWithin(voiceCleanup, VOICE_CLEANUP_TIMEOUT_MS, scheduler),
-    audioCleanup,
+    settleWithin(audioCleanup, VOICE_CLEANUP_TIMEOUT_MS, scheduler),
   ]);
+}
+
+export function recoverCurrentNegotiationFailure(
+  isCurrent: () => boolean,
+  recovery: {
+    clearNegotiating(): void;
+    scheduleRetry(): void;
+    notifyFailure(): void;
+  },
+): boolean {
+  if (!isCurrent()) return false;
+  recovery.clearNegotiating();
+  recovery.notifyFailure();
+  recovery.scheduleRetry();
+  return true;
 }
 
 export function resetVoiceAfterPeerReplacement(

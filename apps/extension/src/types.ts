@@ -2,6 +2,7 @@ import type { PlaybackCommand, PlaybackState } from '@watch-together/protocol';
 
 export interface StartCaptureMessage {
   type: 'START_CAPTURE';
+  sessionNonce: string;
   streamId: string;
   roomId: string;
   hostToken: string;
@@ -11,6 +12,7 @@ export interface StartCaptureMessage {
 
 export interface StopCaptureMessage {
   type: 'STOP_CAPTURE';
+  sessionNonce: string;
 }
 
 export interface PlaybackCommandMessage {
@@ -82,6 +84,7 @@ export interface ConnectionStatusMessage {
 
 export interface SessionState {
   roomId: string;
+  sessionNonce: string;
   hostToken: string;
   inviteUrl: string;
   androidInviteUrl: string;
@@ -99,12 +102,17 @@ export type OffscreenMessage =
   | SetViewerVoiceVolumeMessage;
 export type ContentMessage = PlaybackCommandMessage;
 export type FromContentMessage = PlaybackStateFromContentMessage | PlayerAvailabilityMessage;
-export type FromOffscreenMessage =
+export interface SessionBoundMessage {
+  sessionNonce: string;
+}
+
+export type FromOffscreenMessage = SessionBoundMessage & (
   | ConnectionStatusMessage
   | PlaybackStateMessage
   | PlaybackCommandMessage
   | CaptureEndedMessage
-  | VoiceStatusMessage;
+  | VoiceStatusMessage
+);
 
 export interface TurnCredentials {
   username: string;

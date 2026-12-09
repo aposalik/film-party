@@ -10,16 +10,17 @@ import type {
   CaptureEndedMessage,
   ConnectionStatusMessage,
   FromContentMessage,
+  FromOffscreenMessage,
   OffscreenMessage,
   PlaybackCommandMessage,
   PlaybackObservation,
-  PlaybackStateMessage,
   StartCaptureMessage,
   TurnCredentials,
   VoiceStatusMessage,
 } from '../types.js';
 import {
   OrderedCurrentWork,
+  recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
   settleWithin,
   shutdownSessionResources,
@@ -28,8 +29,10 @@ import {
 import { VoiceSession } from './voice-session.js';
 
 const VOICE_OFF: VoiceState = { enabled: false, muted: false };
+const MAX_NEGOTIATION_RETRIES = 3;
 
 interface Session {
+  sessionNonce: string;
   pc: RTCPeerConnection;
   voiceSession: VoiceSession;
   hostVoiceTransceiver: RTCRtpTransceiver;
@@ -42,6 +45,7 @@ interface Session {
   authenticated: boolean;
   viewerConnected: boolean;
   negotiating: boolean;
+  negotiationRetries: number;
   stopped: boolean;
   retryTimer: number | null;
   peerReplacement: Promise<void> | null;
@@ -77,30 +81,41 @@ function isCurrentPeer(session: Session, peer: PeerIdentity): boolean {
 }
 
 function notifyStatus(
+  sessionNonce: string,
   status: ConnectionStatusMessage['status'],
   error?: string,
 ): void {
-  const message: ConnectionStatusMessage = {
+  chrome.runtime.sendMessage({
     type: 'CONNECTION_STATUS',
+    sessionNonce,
     status,
     ...(error === undefined ? {} : { error }),
-  };
-  chrome.runtime.sendMessage(message).catch(() => undefined);
+  } satisfies FromOffscreenMessage).catch(() => undefined);
 }
 
-function notifyPlaybackState(state: PlaybackState): void {
-  const message: PlaybackStateMessage = { type: 'PLAYBACK_STATE', state };
-  chrome.runtime.sendMessage(message).catch(() => undefined);
+function notifyPlaybackState(sessionNonce: string, state: PlaybackState): void {
+  chrome.runtime.sendMessage({
+    type: 'PLAYBACK_STATE',
+    sessionNonce,
+    state,
+  } satisfies FromOffscreenMessage).catch(() => undefined);
 }
 
-function notifyCaptureEnded(reason: CaptureEndedMessage['reason']): void {
-  chrome.runtime.sendMessage({ type: 'CAPTURE_ENDED', reason } satisfies CaptureEndedMessage).catch(
+function notifyCaptureEnded(
+  sessionNonce: string,
+  reason: CaptureEndedMessage['reason'],
+): void {
+  chrome.runtime.sendMessage({
+    type: 'CAPTURE_ENDED',
+    sessionNonce,
+    reason,
+  } satisfies FromOffscreenMessage).catch(() => undefined);
+}
+
+function notifyVoiceStatus(sessionNonce: string, status: VoiceStatusMessage): void {
+  chrome.runtime.sendMessage({ ...status, sessionNonce } satisfies FromOffscreenMessage).catch(
     () => undefined,
   );
-}
-
-function notifyVoiceStatus(status: VoiceStatusMessage): void {
-  chrome.runtime.sendMessage(status).catch(() => undefined);
 }
 
 function buildIceServers(turnCredentials: TurnCredentials | null): RTCIceServer[] {
@@ -183,7 +198,7 @@ function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources
     },
     onStatus: (status) => {
       if (activeSession === session && session.voiceSession === voiceSession) {
-        notifyVoiceStatus(status);
+        notifyVoiceStatus(session.sessionNonce, status);
       }
     },
   });
@@ -207,12 +222,13 @@ function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources
   pc.addEventListener('connectionstatechange', () => {
     if (activeSession !== session || session.pc !== pc) return;
     if (pc.connectionState === 'connected') {
-      notifyStatus('peer-connected');
+      session.negotiationRetries = 0;
+      notifyStatus(session.sessionNonce, 'peer-connected');
     } else if (pc.connectionState === 'failed') {
-      notifyStatus('error', 'WebRTC connection failed');
-      notifyCaptureEnded('connection-failed');
+      notifyStatus(session.sessionNonce, 'error', 'WebRTC connection failed');
+      notifyCaptureEnded(session.sessionNonce, 'connection-failed');
     } else if (pc.connectionState === 'disconnected') {
-      notifyStatus('disconnected');
+      notifyStatus(session.sessionNonce, 'disconnected');
     }
   });
 
@@ -249,8 +265,11 @@ function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void
 
     session.remoteIce = [];
     session.negotiating = false;
+    session.negotiationRetries = 0;
     Object.assign(session, createPeer(session, iceServers));
-    resetVoiceAfterPeerReplacement(session, notifyVoiceStatus);
+    resetVoiceAfterPeerReplacement(session, (status) =>
+      notifyVoiceStatus(session.sessionNonce, status),
+    );
     if (session.authenticated && session.viewerConnected) sendLocalVoiceState(session);
   })();
   session.peerReplacement = replacement;
@@ -311,7 +330,7 @@ async function negotiate(session: Session): Promise<void> {
 
   const peer = capturePeer(session);
   session.negotiating = true;
-  notifyStatus('negotiating');
+  notifyStatus(session.sessionNonce, 'negotiating');
   try {
     await configureVideoSender(peer.pc);
     if (!isCurrentPeer(session, peer)) return;
@@ -323,13 +342,19 @@ async function negotiate(session: Session): Promise<void> {
   } catch {
     if (isCurrentPeer(session, peer)) {
       session.negotiating = false;
-      notifyStatus('error', 'Unable to create WebRTC offer');
+      notifyStatus(session.sessionNonce, 'error', 'Unable to create WebRTC offer');
     }
   }
 }
 
 function scheduleNegotiationRetry(session: Session): void {
   if (session.retryTimer !== null) window.clearTimeout(session.retryTimer);
+  if (session.negotiationRetries >= MAX_NEGOTIATION_RETRIES) {
+    session.negotiating = false;
+    notifyStatus(session.sessionNonce, 'error', 'WebRTC negotiation failed after retries');
+    return;
+  }
+  session.negotiationRetries += 1;
   session.retryTimer = window.setTimeout(() => {
     session.retryTimer = null;
     if (activeSession === session) {
@@ -349,6 +374,7 @@ async function applyRemoteAnswer(
   await peer.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
   if (!isCurrent()) return;
   session.negotiating = false;
+  session.negotiationRetries = 0;
   for (const candidate of session.remoteIce.splice(0)) {
     if (!isCurrent()) return;
     await peer.pc.addIceCandidate(candidate);
@@ -394,14 +420,14 @@ async function handleServerMessage(
   switch (message.type) {
     case 'session.authenticated':
       session.authenticated = true;
-      notifyStatus('authenticated');
+      notifyStatus(session.sessionNonce, 'authenticated');
       if (session.viewerConnected) sendLocalVoiceState(session);
       return;
     case 'presence.snapshot': {
       const wasConnected = session.viewerConnected;
       session.viewerConnected = message.payload.viewerConnected;
       if (!session.viewerConnected) {
-        notifyStatus('waiting-for-viewer');
+        notifyStatus(session.sessionNonce, 'waiting-for-viewer');
         if (wasConnected) await replacePeer(session, iceServers);
       } else {
         if (session.peerReplacement) await session.peerReplacement;
@@ -412,7 +438,18 @@ async function handleServerMessage(
       return;
     }
     case 'signal.answer':
-      await applyRemoteAnswer(session, peer, message.payload, isCurrent);
+      try {
+        await applyRemoteAnswer(session, peer, message.payload, isCurrent);
+      } catch {
+        recoverCurrentNegotiationFailure(isCurrent, {
+          clearNegotiating: () => {
+            session.negotiating = false;
+          },
+          notifyFailure: () =>
+            notifyStatus(session.sessionNonce, 'error', 'Unable to apply WebRTC answer'),
+          scheduleRetry: () => scheduleNegotiationRetry(session),
+        });
+      }
       return;
     case 'signal.ice':
       await applyRemoteIce(session, peer, message.payload, isCurrent);
@@ -420,11 +457,12 @@ async function handleServerMessage(
     case 'playback.command':
       await chrome.runtime.sendMessage({
         type: 'PLAYBACK_COMMAND',
+        sessionNonce: session.sessionNonce,
         command: message.payload.command,
-      } satisfies PlaybackCommandMessage);
+      } satisfies FromOffscreenMessage);
       return;
     case 'playback.state':
-      notifyPlaybackState(message.payload);
+      notifyPlaybackState(session.sessionNonce, message.payload);
       sendPlaybackState(session, session.sequencer.acknowledge(message.payload));
       return;
     case 'voice.state':
@@ -434,10 +472,13 @@ async function handleServerMessage(
       return;
     case 'error.protocol':
       if (message.payload.currentState) {
-        notifyPlaybackState(message.payload.currentState);
+        notifyPlaybackState(session.sessionNonce, message.payload.currentState);
         sendPlaybackState(session, session.sequencer.reconcile(message.payload.currentState));
       }
-      if (message.payload.code === 'PEER_UNAVAILABLE') scheduleNegotiationRetry(session);
+      if (isCurrent() && message.payload.code === 'PEER_UNAVAILABLE') {
+        session.negotiating = false;
+        scheduleNegotiationRetry(session);
+      }
       return;
     case 'room.ended':
       await stopSession(false);
@@ -456,6 +497,7 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
 
   const placeholder = {} as Session;
   const session: Session = Object.assign(placeholder, {
+    sessionNonce: message.sessionNonce,
     pc: null,
     ws: null,
     stream,
@@ -465,6 +507,7 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
     authenticated: false,
     viewerConnected: false,
     negotiating: false,
+    negotiationRetries: 0,
     stopped: false,
     retryTimer: null,
     peerReplacement: null,
@@ -481,12 +524,12 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
   wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   session.ws = new WebSocket(wsUrl);
   activeSession = session;
-  notifyStatus('connecting');
+  notifyStatus(session.sessionNonce, 'connecting');
 
   for (const track of stream.getTracks()) {
     track.addEventListener('ended', () => {
       if (activeSession !== session) return;
-      notifyCaptureEnded('track-ended');
+      notifyCaptureEnded(session.sessionNonce, 'track-ended');
       void stopSession(false);
     });
   }
@@ -508,20 +551,22 @@ async function startSession(message: StartCaptureMessage): Promise<void> {
         )
         .catch(() => {
           if (isCurrentPeer(session, peer)) {
-            notifyStatus('error', 'Invalid signaling transition');
+            notifyStatus(session.sessionNonce, 'error', 'Invalid signaling transition');
           }
         });
     } catch {
-      notifyStatus('error', 'Invalid server message');
+      notifyStatus(session.sessionNonce, 'error', 'Invalid server message');
     }
   });
   session.ws.addEventListener('close', () => {
     if (activeSession !== session) return;
-    notifyStatus('disconnected');
+    notifyStatus(session.sessionNonce, 'disconnected');
     void stopSession(false);
   });
   session.ws.addEventListener('error', () => {
-    if (activeSession === session) notifyStatus('error', 'WebSocket connection failed');
+    if (activeSession === session) {
+      notifyStatus(session.sessionNonce, 'error', 'WebSocket connection failed');
+    }
   });
 }
 
@@ -544,7 +589,7 @@ async function stopSession(notify = true): Promise<void> {
     closePeer: () => session.pc.close(),
     closeAudio: () => session.audioContext?.close() ?? Promise.resolve(),
   });
-  if (notify) notifyStatus('disconnected');
+  if (notify) notifyStatus(session.sessionNonce, 'disconnected');
   await cleanup;
 }
 
@@ -589,12 +634,15 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   if (requiresServiceWorker && (sender.tab !== undefined || sender.documentId !== undefined)) return;
   if (typed.type === 'START_CAPTURE') {
     void startSession(typed).catch(() => {
-      notifyStatus('error', 'Tab capture failed');
-      notifyCaptureEnded('source-unavailable');
+      notifyStatus(typed.sessionNonce, 'error', 'Tab capture failed');
+      notifyCaptureEnded(typed.sessionNonce, 'source-unavailable');
       void stopSession(false);
     });
   } else if (typed.type === 'STOP_CAPTURE') {
-    acknowledgeAction(stopSession(), sendResponse);
+    acknowledgeAction(
+      activeSession?.sessionNonce === typed.sessionNonce ? stopSession() : Promise.resolve(),
+      sendResponse,
+    );
     return true;
   } else if (typed.type === 'SET_HOST_VOICE') {
     const session = activeSession;
@@ -618,7 +666,11 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     if (!activeSession) return;
     const state = activeSession.sequencer.enqueue(typed.state as PlaybackObservation);
     sendPlaybackState(activeSession, state);
-  } else if (typed.type === 'PLAYER_AVAILABILITY' && !typed.available) {
-    notifyStatus('error', 'No controllable HTML5 video was found in the captured tab');
+  } else if (typed.type === 'PLAYER_AVAILABILITY' && !typed.available && activeSession) {
+    notifyStatus(
+      activeSession.sessionNonce,
+      'error',
+      'No controllable HTML5 video was found in the captured tab',
+    );
   }
 });
