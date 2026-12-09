@@ -1,0 +1,427 @@
+import 'dart:async';
+
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:watch_together/models/voice_state.dart';
+import 'package:watch_together/src/webrtc/local_voice_session.dart';
+
+void main() {
+  late _UserMediaFake userMedia;
+  late _FakeSender sender;
+  late _MuteFake mute;
+  late List<VoiceState> states;
+  late int failures;
+  late LocalVoiceSession session;
+
+  setUp(() {
+    userMedia = _UserMediaFake();
+    sender = _FakeSender();
+    mute = _MuteFake();
+    states = [];
+    failures = 0;
+    session = LocalVoiceSession(
+      getUserMedia: userMedia.call,
+      setMicrophoneMute: mute.call,
+      isPermissionFailure: (error) => error is _PermissionFailure,
+      onState: states.add,
+      onFailure: () => failures += 1,
+    )..bindSender(sender);
+  });
+
+  tearDown(() async {
+    await session.dispose();
+  });
+
+  test('construction and sender binding never request microphone', () {
+    expect(userMedia.requests, isEmpty);
+    expect(session.state.phase, VoicePhase.off);
+  });
+
+  test(
+    'uses processing constraints and keeps only first audio track',
+    () async {
+      final first = _FakeTrack('audio');
+      final second = _FakeTrack('audio');
+      final video = _FakeTrack('video');
+      userMedia.enqueueStream(_FakeStream([first, second, video]));
+
+      await session.enable();
+
+      expect(userMedia.requests, [
+        {
+          'video': false,
+          'audio': {
+            'echoCancellation': true,
+            'noiseSuppression': true,
+            'autoGainControl': true,
+          },
+        },
+      ]);
+      expect(sender.replacements, [first]);
+      expect(first.stopCount, 0);
+      expect(second.stopCount, 1);
+      expect(video.stopCount, 1);
+      expect(session.state.phase, VoicePhase.live);
+    },
+  );
+
+  test(
+    'mutes, unmutes, then clears sender before stopping exactly once',
+    () async {
+      final order = <String>[];
+      final track = _FakeTrack('audio', onStop: () => order.add('stop'));
+      userMedia.enqueueStream(_FakeStream([track]));
+      sender.onReplace = (value) async {
+        order.add(value == null ? 'clear' : 'attach');
+      };
+      await session.enable();
+
+      await session.setMuted(true);
+      await session.setMuted(false);
+      await session.disable();
+      await session.disable();
+
+      expect(mute.values, [(true, track), (false, track)]);
+      expect(
+        states.map((value) => value.phase),
+        containsAllInOrder([
+          VoicePhase.requesting,
+          VoicePhase.live,
+          VoicePhase.muted,
+          VoicePhase.live,
+          VoicePhase.off,
+        ]),
+      );
+      expect(order, ['attach', 'clear', 'stop']);
+      expect(track.stopCount, 1);
+    },
+  );
+
+  test('mute native failure clears sender and becomes unavailable', () async {
+    final track = _FakeTrack('audio');
+    userMedia.enqueueStream(_FakeStream([track]));
+    await session.enable();
+    mute.fail = true;
+
+    await session.setMuted(true);
+
+    expect(sender.replacements, [track, null]);
+    expect(track.stopCount, 1);
+    expect(session.state.phase, VoicePhase.unavailable);
+    expect(failures, 1);
+  });
+
+  test('maps permission failure to denied without exposing error', () async {
+    userMedia.enqueueError(_PermissionFailure('private device detail'));
+
+    await session.enable();
+
+    expect(session.state.phase, VoicePhase.denied);
+    expect(failures, 1);
+    expect(sender.replacements, isEmpty);
+  });
+
+  test(
+    'maps no audio track and sender attach failure to unavailable',
+    () async {
+      final video = _FakeTrack('video');
+      userMedia.enqueueStream(_FakeStream([video]));
+
+      await session.enable();
+
+      expect(session.state.phase, VoicePhase.unavailable);
+      expect(video.stopCount, 1);
+      expect(failures, 1);
+
+      final audio = _FakeTrack('audio');
+      userMedia.enqueueStream(_FakeStream([audio]));
+      sender.failNonNull = true;
+
+      await session.enable();
+
+      expect(session.state.phase, VoicePhase.unavailable);
+      expect(sender.replacements, [audio, null]);
+      expect(audio.stopCount, 1);
+      expect(failures, 2);
+    },
+  );
+
+  test(
+    'coalesces duplicate enable while request is pending and once live',
+    () async {
+      final request = _Deferred<MediaStream>();
+      userMedia.enqueueFuture(request.future);
+      final first = session.enable();
+      final second = session.enable();
+
+      expect(userMedia.requests, hasLength(1));
+
+      final track = _FakeTrack('audio');
+      request.complete(_FakeStream([track]));
+      await Future.wait([first, second]);
+      await session.enable();
+
+      expect(userMedia.requests, hasLength(1));
+      expect(sender.replacements, [track]);
+    },
+  );
+
+  test('disable then immediate re-enable owns fresh request', () async {
+    final firstRequest = _Deferred<MediaStream>();
+    final secondRequest = _Deferred<MediaStream>();
+    userMedia.enqueueFuture(firstRequest.future);
+    userMedia.enqueueFuture(secondRequest.future);
+
+    final firstEnable = session.enable();
+    final disabling = session.disable();
+    final secondEnable = session.enable();
+
+    expect(userMedia.requests, hasLength(2));
+
+    final firstTrack = _FakeTrack('audio');
+    firstRequest.complete(_FakeStream([firstTrack]));
+    await firstEnable;
+    expect(firstTrack.stopCount, 1);
+    expect(
+      sender.replacements.where((value) => identical(value, firstTrack)),
+      isEmpty,
+    );
+
+    final secondTrack = _FakeTrack('audio');
+    secondRequest.complete(_FakeStream([secondTrack]));
+    await Future.wait([disabling, secondEnable]);
+
+    expect(sender.replacements.last, same(secondTrack));
+    expect(session.state.phase, VoicePhase.live);
+  });
+
+  test(
+    'late stream after reset is stopped without reset waiting for it',
+    () async {
+      final request = _Deferred<MediaStream>();
+      userMedia.enqueueFuture(request.future);
+      final enabling = session.enable();
+
+      await session.reset().timeout(const Duration(seconds: 1));
+      expect(session.state.phase, VoicePhase.off);
+
+      final track = _FakeTrack('audio');
+      request.complete(_FakeStream([track]));
+      await enabling;
+
+      expect(track.stopCount, 1);
+      expect(
+        sender.replacements.where((value) => identical(value, track)),
+        isEmpty,
+      );
+      expect(session.state.phase, VoicePhase.off);
+    },
+  );
+
+  test(
+    'late stream after dispose is stopped and cannot publish state',
+    () async {
+      final request = _Deferred<MediaStream>();
+      userMedia.enqueueFuture(request.future);
+      final enabling = session.enable();
+
+      await session.dispose();
+      final stateCount = states.length;
+      final track = _FakeTrack('audio');
+      request.complete(_FakeStream([track]));
+      await enabling;
+
+      expect(track.stopCount, 1);
+      expect(states, hasLength(stateCount));
+      await session.enable();
+      expect(userMedia.requests, hasLength(1));
+    },
+  );
+
+  test('track ending during pending attach is cleared before stop', () async {
+    final attachment = _Deferred<void>();
+    final clear = _Deferred<void>();
+    final order = <String>[];
+    final track = _FakeTrack('audio', onStop: () => order.add('stop'));
+    userMedia.enqueueStream(_FakeStream([track]));
+    sender.onReplace = (value) async {
+      if (value == track) await attachment.future;
+      if (value == null) {
+        order.add('clear');
+        await clear.future;
+      }
+    };
+
+    final enabling = session.enable();
+    await _flush();
+    track.end();
+    attachment.complete();
+    await _flush();
+
+    expect(sender.replacements.last, isNull);
+    expect(track.stopCount, 0);
+
+    clear.complete();
+    await enabling;
+
+    expect(order, ['clear', 'stop']);
+    expect(session.state.phase, VoicePhase.unavailable);
+    expect(track.stopCount, 1);
+  });
+
+  test('reset wins a concurrent track-ended cleanup', () async {
+    final clear = _Deferred<void>();
+    final track = _FakeTrack('audio');
+    userMedia.enqueueStream(_FakeStream([track]));
+    sender.onReplace = (value) async {
+      if (value == null) await clear.future;
+    };
+    await session.enable();
+
+    track.end();
+    await _flush();
+    final reset = session.reset();
+    clear.complete();
+    await reset;
+    await _flush();
+
+    expect(session.state.phase, VoicePhase.off);
+    expect(track.stopCount, 1);
+  });
+
+  test('reset and dispose cleanup are idempotent', () async {
+    final track = _FakeTrack('audio');
+    userMedia.enqueueStream(_FakeStream([track]));
+    await session.enable();
+
+    await Future.wait([session.reset(), session.reset()]);
+    await Future.wait([session.dispose(), session.dispose()]);
+
+    expect(sender.replacements.where((value) => value == null), hasLength(1));
+    expect(track.stopCount, 1);
+    expect(session.state.phase, VoicePhase.off);
+  });
+}
+
+Future<void> _flush() async {
+  for (var index = 0; index < 8; index += 1) {
+    await Future<void>.value();
+  }
+}
+
+class _UserMediaFake {
+  final requests = <Map<String, dynamic>>[];
+  final _results = <Future<MediaStream>>[];
+
+  void enqueueStream(MediaStream stream) {
+    _results.add(Future.value(stream));
+  }
+
+  void enqueueFuture(Future<MediaStream> stream) {
+    _results.add(stream);
+  }
+
+  void enqueueError(Object error) {
+    _results.add(Future.error(error));
+  }
+
+  Future<MediaStream> call(Map<String, dynamic> constraints) {
+    requests.add(constraints);
+    return _results.removeAt(0);
+  }
+}
+
+class _MuteFake {
+  final values = <(bool, MediaStreamTrack)>[];
+  bool fail = false;
+
+  Future<void> call(bool muted, MediaStreamTrack track) async {
+    values.add((muted, track));
+    if (fail) throw StateError('raw mute failure');
+  }
+}
+
+class _FakeSender implements RTCRtpSender {
+  final replacements = <MediaStreamTrack?>[];
+  Future<void> Function(MediaStreamTrack? track)? onReplace;
+  bool failNonNull = false;
+
+  @override
+  Future<void> replaceTrack(MediaStreamTrack? track) async {
+    replacements.add(track);
+    if (failNonNull && track != null) throw StateError('raw sender failure');
+    await onReplace?.call(track);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeTrack implements MediaStreamTrack {
+  _FakeTrack(this.kind, {this.onStop});
+
+  @override
+  final String kind;
+  final void Function()? onStop;
+  int stopCount = 0;
+  bool _enabled = true;
+
+  @override
+  StreamTrackCallback? onEnded;
+
+  @override
+  bool get enabled => _enabled;
+
+  @override
+  set enabled(bool value) {
+    _enabled = value;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCount += 1;
+    onStop?.call();
+  }
+
+  void end() => onEnded?.call();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeStream extends MediaStream {
+  _FakeStream(this.tracks) : super('fake', 'local');
+
+  final List<MediaStreamTrack> tracks;
+
+  @override
+  List<MediaStreamTrack> getTracks() => List.unmodifiable(tracks);
+
+  @override
+  List<MediaStreamTrack> getAudioTracks() =>
+      tracks.where((track) => track.kind == 'audio').toList();
+
+  @override
+  List<MediaStreamTrack> getVideoTracks() =>
+      tracks.where((track) => track.kind == 'video').toList();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Deferred<T> {
+  _Deferred() {
+    future = _completer.future;
+  }
+
+  final Completer<T> _completer = Completer<T>();
+  late final Future<T> future;
+
+  void complete([T? value]) => _completer.complete(value as T);
+}
+
+class _PermissionFailure implements Exception {
+  const _PermissionFailure(this.detail);
+
+  final String detail;
+}

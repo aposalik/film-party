@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watch_together/models/voice_state.dart';
@@ -46,6 +48,47 @@ void main() {
       expect(viewer.hostVoiceTransceiver?.transceiverId, 'transceiver-3');
       expect(viewer.viewerVoiceTransceiver?.transceiverId, 'transceiver-4');
       expect(viewer.viewerVoiceSender, same(peer.addedTransceivers[3].sender));
+    },
+  );
+
+  test(
+    'captures only on explicit enable using reserved viewer sender',
+    () async {
+      await viewer.dispose();
+      var captureCount = 0;
+      final microphone = _FakeTrack('audio');
+      viewer = WebRtcViewer(
+        peerFactory: (_, _) async => peer,
+        rendererBinding: renderer,
+        setTrackVolume: volume.call,
+        getUserMedia: (constraints) async {
+          captureCount += 1;
+          return _FakeStream('microphone', tracks: [microphone]);
+        },
+      );
+
+      await viewer.initialize(const []);
+      await viewer.acceptOffer('offer');
+      expect(captureCount, 0);
+      expect(viewer.localVoiceState.phase, VoicePhase.off);
+
+      await viewer.enableMicrophone();
+
+      expect(captureCount, 1);
+      expect(viewer.localVoiceState.phase, VoicePhase.live);
+      for (final transceiver in peer.addedTransceivers.take(3)) {
+        expect((transceiver.sender as _FakeSender).replacements, isEmpty);
+      }
+      expect((peer.addedTransceivers[3].sender as _FakeSender).replacements, [
+        microphone,
+      ]);
+
+      await viewer.disableMicrophone();
+      expect((peer.addedTransceivers[3].sender as _FakeSender).replacements, [
+        microphone,
+        null,
+      ]);
+      expect(viewer.localVoiceState.phase, VoicePhase.off);
     },
   );
 
@@ -200,6 +243,54 @@ void main() {
     },
   );
 
+  test('serializes rapid remote volume writes and reset silence', () async {
+    await viewer.dispose();
+    final deferredVolume = _DeferredVolumeRecorder();
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => peer,
+      rendererBinding: renderer,
+      setTrackVolume: deferredVolume.call,
+    );
+    await viewer.initialize(const []);
+    final voice = _FakeTrack('audio');
+
+    final arrival = peer.emitTrack(
+      track: voice,
+      transceiver: peer.addedTransceivers[2],
+    );
+    await _flushMicrotasks();
+    expect(deferredVolume.values, [0.0]);
+    deferredVolume.completeNext();
+    await arrival;
+
+    final live = viewer.applyHostVoiceState(
+      VoiceState.fromWire(enabled: true, muted: false),
+    );
+    await _flushMicrotasks();
+    final selected = viewer.setHostVoiceVolume(0.4);
+    final reset = viewer.resetSession();
+    await _flushMicrotasks();
+
+    expect(deferredVolume.values, [0.0, 1.0]);
+    expect(deferredVolume.maxActive, 1);
+    expect(peer.closed, isFalse);
+
+    deferredVolume.completeNext();
+    await _flushMicrotasks();
+    expect(deferredVolume.values, [0.0, 1.0, 0.4]);
+    deferredVolume.completeNext();
+    await _flushMicrotasks();
+    expect(deferredVolume.values, [0.0, 1.0, 0.4, 0.0]);
+    expect(peer.closed, isFalse);
+
+    deferredVolume.completeNext();
+    await Future.wait([live, selected, reset]);
+
+    expect(deferredVolume.maxActive, 1);
+    expect(peer.closed, isTrue);
+    expect(viewer.hostVoiceState.phase, VoicePhase.off);
+  });
+
   test('volume plugin failure becomes generic unavailable state', () async {
     volume.fail = true;
     final failures = <void>[];
@@ -347,6 +438,33 @@ class _FakeRenderer implements ViewerRendererBinding {
   }
 }
 
+Future<void> _flushMicrotasks() async {
+  for (var index = 0; index < 8; index += 1) {
+    await Future<void>.value();
+  }
+}
+
+class _DeferredVolumeRecorder {
+  final values = <double>[];
+  final _pending = <Completer<void>>[];
+  int active = 0;
+  int maxActive = 0;
+
+  Future<void> call(double value, MediaStreamTrack track) async {
+    values.add(value);
+    active += 1;
+    if (active > maxActive) maxActive = active;
+    final pending = Completer<void>();
+    _pending.add(pending);
+    await pending.future;
+    active -= 1;
+  }
+
+  void completeNext() {
+    _pending.firstWhere((value) => !value.isCompleted).complete();
+  }
+}
+
 class _VolumeRecorder {
   final calls = <(double, MediaStreamTrack)>[];
   bool fail = false;
@@ -367,6 +485,12 @@ class _FakeSender implements RTCRtpSender {
 
   @override
   final String senderId;
+  final replacements = <MediaStreamTrack?>[];
+
+  @override
+  Future<void> replaceTrack(MediaStreamTrack? track) async {
+    replacements.add(track);
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -379,13 +503,41 @@ class _FakeTrack implements MediaStreamTrack {
   final String kind;
   @override
   StreamTrackCallback? onEnded;
+  bool _enabled = true;
+  int stopCount = 0;
+
+  @override
+  bool get enabled => _enabled;
+
+  @override
+  set enabled(bool value) {
+    _enabled = value;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCount += 1;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _FakeStream extends MediaStream {
-  _FakeStream(String id) : super(id, 'remote');
+  _FakeStream(String id, {this.tracks = const []}) : super(id, 'remote');
+
+  final List<MediaStreamTrack> tracks;
+
+  @override
+  List<MediaStreamTrack> getTracks() => tracks;
+
+  @override
+  List<MediaStreamTrack> getAudioTracks() =>
+      tracks.where((track) => track.kind == 'audio').toList();
+
+  @override
+  List<MediaStreamTrack> getVideoTracks() =>
+      tracks.where((track) => track.kind == 'video').toList();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

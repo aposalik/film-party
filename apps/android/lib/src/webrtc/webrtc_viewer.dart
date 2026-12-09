@@ -6,6 +6,8 @@ import '../../models/voice_state.dart';
 import '../network/room_api.dart';
 import '../protocol/protocol.dart';
 import 'host_voice_settings.dart';
+import 'local_voice_session.dart';
+import 'serial_operation_queue.dart';
 import 'webrtc_viewer_dependencies.dart';
 
 export 'webrtc_viewer_dependencies.dart';
@@ -15,9 +17,22 @@ class WebRtcViewer {
     ViewerPeerFactory? peerFactory,
     ViewerRendererBinding? rendererBinding,
     TrackVolumeSetter? setTrackVolume,
+    UserMediaGetter? getUserMedia,
+    MicrophoneMuteSetter? setMicrophoneMute,
+    PermissionFailureClassifier? isPermissionFailure,
   }) : _peerFactory = peerFactory ?? createPluginViewerPeer,
        _rendererBinding = rendererBinding ?? PluginViewerRenderer(),
-       _setTrackVolume = setTrackVolume ?? Helper.setVolume;
+       _setTrackVolume = setTrackVolume ?? Helper.setVolume {
+    _localVoice = LocalVoiceSession(
+      getUserMedia: getUserMedia ?? getPluginUserMedia,
+      setMicrophoneMute: setMicrophoneMute ?? setPluginMicrophoneMute,
+      isPermissionFailure: isPermissionFailure ?? isPluginPermissionFailure,
+      onState: (state) {
+        if (!_localVoiceStates.isClosed) _localVoiceStates.add(state);
+      },
+      onFailure: _publishStateFailure,
+    );
+  }
 
   final ViewerPeerFactory _peerFactory;
   final ViewerRendererBinding _rendererBinding;
@@ -29,7 +44,10 @@ class WebRtcViewer {
       StreamController.broadcast();
   final StreamController<double> _hostVoiceVolumes =
       StreamController.broadcast();
+  final StreamController<VoiceState> _localVoiceStates =
+      StreamController.broadcast();
   final StreamController<void> _stateFailures = StreamController.broadcast();
+  late final LocalVoiceSession _localVoice;
   RTCPeerConnection? _peer;
   void Function(IcePayload ice)? onLocalIce;
   final List<RTCIceCandidate> _pendingRemoteIce = [];
@@ -42,12 +60,18 @@ class WebRtcViewer {
   RTCRtpSender? _viewerVoiceSender;
   MediaStreamTrack? _hostVoiceTrack;
   final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
+  final SerialOperationQueue _remoteVolumeQueue = SerialOperationQueue();
+  Future<void>? _resetPromise;
+  Future<void>? _disposePromise;
+  bool _resetting = false;
+  bool _disposed = false;
 
   RTCVideoRenderer get renderer => _rendererBinding.view;
   Stream<String> get connectionStates => _connectionStates.stream;
   Stream<String> get iceStates => _iceStates.stream;
   Stream<VoiceState> get hostVoiceStates => _hostVoiceStates.stream;
   Stream<double> get hostVoiceVolumes => _hostVoiceVolumes.stream;
+  Stream<VoiceState> get localVoiceStates => _localVoiceStates.stream;
   Stream<void> get stateFailures => _stateFailures.stream;
   RTCRtpTransceiver? get movieVideoTransceiver => _movieVideoTransceiver;
   RTCRtpTransceiver? get movieAudioTransceiver => _movieAudioTransceiver;
@@ -56,10 +80,12 @@ class WebRtcViewer {
   RTCRtpSender? get viewerVoiceSender => _viewerVoiceSender;
   MediaStreamTrack? get hostVoiceTrack => _hostVoiceTrack;
   VoiceState get hostVoiceState => _hostVoiceSettings.state;
+  VoiceState get localVoiceState => _localVoice.state;
   double get selectedHostVoiceVolume => _hostVoiceSettings.selectedVolume;
   double get effectiveHostVoiceVolume => _hostVoiceSettings.effectiveVolume;
 
   Future<void> initialize(List<IceServerConfig> turnServers) async {
+    if (_disposed) throw StateError('WebRTC viewer is disposed');
     await resetSession();
     if (!_rendererInitialized) {
       await _rendererBinding.initialize();
@@ -91,6 +117,7 @@ class WebRtcViewer {
       init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendOnly),
     );
     _viewerVoiceSender = _viewerVoiceTransceiver!.sender;
+    _localVoice.bindSender(_viewerVoiceSender);
     peer.onIceCandidate = (candidate) {
       final value = candidate.candidate;
       if (value == null || value.isEmpty) return;
@@ -108,6 +135,7 @@ class WebRtcViewer {
   }
 
   Future<void> _handleTrack(RTCTrackEvent event) async {
+    if (_disposed || _resetting) return;
     if (_matches(event, _movieVideoTransceiver)) {
       if (event.track.kind == 'video' && event.streams.isNotEmpty) {
         _rendererBinding.setStream(event.streams.first);
@@ -141,7 +169,7 @@ class WebRtcViewer {
     }
     if (oldTrack != null) {
       oldTrack.onEnded = null;
-      await _applyTrackVolume(oldTrack, 0.0);
+      await _queueHostVoiceVolume(oldTrack, 0.0);
     }
     _hostVoiceTrack = track;
     track.onEnded = () {
@@ -152,12 +180,24 @@ class WebRtcViewer {
     await _applyHostVoiceVolume();
   }
 
+  Future<void> enableMicrophone() =>
+      _disposed || _resetting ? Future<void>.value() : _localVoice.enable();
+
+  Future<void> setMicrophoneMuted(bool muted) => _disposed || _resetting
+      ? Future<void>.value()
+      : _localVoice.setMuted(muted);
+
+  Future<void> disableMicrophone() =>
+      _disposed || _resetting ? Future<void>.value() : _localVoice.disable();
+
   Future<void> applyHostVoiceState(VoiceState state) async {
+    if (_disposed || _resetting) return;
     _setHostVoiceState(state);
     await _applyHostVoiceVolume();
   }
 
   Future<void> setHostVoiceVolume(num volume) async {
+    if (_disposed || _resetting) return;
     _hostVoiceSettings.selectVolume(volume);
     if (!_hostVoiceVolumes.isClosed) {
       _hostVoiceVolumes.add(_hostVoiceSettings.selectedVolume);
@@ -170,19 +210,27 @@ class WebRtcViewer {
     if (!_hostVoiceStates.isClosed) _hostVoiceStates.add(state);
   }
 
-  Future<void> _applyHostVoiceVolume() async {
+  Future<void> _applyHostVoiceVolume() {
     final track = _hostVoiceTrack;
-    if (track == null) return;
-    await _applyTrackVolume(track, effectiveHostVoiceVolume);
+    if (track == null) return Future<void>.value();
+    return _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
   }
 
-  Future<void> _applyTrackVolume(MediaStreamTrack track, double volume) async {
-    try {
-      await _setTrackVolume(volume, track);
-    } catch (_) {
-      _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
-      if (!_stateFailures.isClosed) _stateFailures.add(null);
-    }
+  Future<void> _queueHostVoiceVolume(MediaStreamTrack track, double volume) {
+    return _remoteVolumeQueue.run(() async {
+      try {
+        await _setTrackVolume(volume, track);
+      } catch (_) {
+        if (!_resetting && !_disposed) {
+          _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
+        }
+        _publishStateFailure();
+      }
+    });
+  }
+
+  void _publishStateFailure() {
+    if (!_stateFailures.isClosed) _stateFailures.add(null);
   }
 
   Future<String> acceptOffer(String sdp) async {
@@ -221,16 +269,33 @@ class WebRtcViewer {
     return peer;
   }
 
-  Future<void> resetSession() async {
+  Future<void> resetSession() {
+    final pending = _resetPromise;
+    if (pending != null) return pending;
+    _resetting = true;
+    final operation = _resetSession();
+    _resetPromise = operation;
+    void finish() {
+      if (identical(_resetPromise, operation)) {
+        _resetPromise = null;
+        _resetting = false;
+      }
+    }
+
+    unawaited(operation.then((_) => finish(), onError: (_) => finish()));
+    return operation;
+  }
+
+  Future<void> _resetSession() async {
     onLocalIce = null;
     _pendingRemoteIce.clear();
     _remoteDescriptionSet = false;
     final hostVoiceTrack = _hostVoiceTrack;
     _hostVoiceTrack = null;
-    if (hostVoiceTrack != null) {
-      hostVoiceTrack.onEnded = null;
-      await _applyTrackVolume(hostVoiceTrack, 0.0);
-    }
+    if (hostVoiceTrack != null) hostVoiceTrack.onEnded = null;
+    _hostVoiceTransceiver = null;
+    _movieVideoTransceiver = null;
+    _movieAudioTransceiver = null;
     _hostVoiceSettings.reset();
     if (!_hostVoiceStates.isClosed) {
       _hostVoiceStates.add(_hostVoiceSettings.state);
@@ -238,11 +303,15 @@ class WebRtcViewer {
     if (!_hostVoiceVolumes.isClosed) {
       _hostVoiceVolumes.add(_hostVoiceSettings.selectedVolume);
     }
-    _movieVideoTransceiver = null;
-    _movieAudioTransceiver = null;
-    _hostVoiceTransceiver = null;
-    _viewerVoiceTransceiver = null;
+    await _localVoice.reset();
+    _localVoice.bindSender(null);
     _viewerVoiceSender = null;
+    _viewerVoiceTransceiver = null;
+    if (hostVoiceTrack != null) {
+      await _queueHostVoiceVolume(hostVoiceTrack, 0.0);
+    } else {
+      await _remoteVolumeQueue.idle;
+    }
     if (_rendererInitialized) _rendererBinding.setStream(null);
     final peer = _peer;
     _peer = null;
@@ -255,14 +324,25 @@ class WebRtcViewer {
   String? _nonEmpty(String? value) =>
       value == null || value.isEmpty ? null : value;
 
-  Future<void> dispose() async {
+  Future<void> dispose() {
+    final pending = _disposePromise;
+    if (pending != null) return pending;
+    _disposed = true;
+    final operation = _dispose();
+    _disposePromise = operation;
+    return operation;
+  }
+
+  Future<void> _dispose() async {
     await resetSession();
+    await _localVoice.dispose();
     if (_rendererInitialized) await _rendererBinding.dispose();
     _rendererInitialized = false;
     await _connectionStates.close();
     await _iceStates.close();
     await _hostVoiceStates.close();
     await _hostVoiceVolumes.close();
+    await _localVoiceStates.close();
     await _stateFailures.close();
   }
 }
