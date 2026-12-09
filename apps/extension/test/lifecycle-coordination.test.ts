@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   OrderedCurrentWork,
+  clearRetryTimer,
   recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
   schedulePeerRetry,
@@ -24,6 +25,74 @@ async function flush(): Promise<void> {
 }
 
 describe('offscreen lifecycle coordination', () => {
+  it('clears retry handles idempotently so settled retries cannot fire', () => {
+    const target = { retryTimer: 42 };
+    const clear = vi.fn();
+
+    clearRetryTimer(target, clear);
+    clearRetryTimer(target, clear);
+
+    expect(target.retryTimer).toBeNull();
+    expect(clear).toHaveBeenCalledOnce();
+    expect(clear).toHaveBeenCalledWith(42);
+  });
+
+  it('leaves no active timer when retry cap cancels the pending retry', () => {
+    const callbacks: Array<() => void> = [];
+    const target = { retryTimer: null as number | null };
+    const retry = vi.fn();
+    const peer = {};
+    let handle: number;
+    handle = schedulePeerRetry(
+      peer,
+      () => true,
+      (callback) => {
+        callbacks.push(callback);
+        return callbacks.length;
+      },
+      750,
+      () => {
+        if (target.retryTimer !== handle) return;
+        retry();
+      },
+    ) as number;
+    target.retryTimer = handle;
+
+    clearRetryTimer(target, () => undefined);
+    callbacks[0]?.();
+
+    expect(target.retryTimer).toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending retry when the current answer settles', () => {
+    const callbacks: Array<() => void> = [];
+    const target = { retryTimer: null as number | null };
+    const retry = vi.fn();
+    const peer = {};
+    let handle: number;
+    handle = schedulePeerRetry(
+      peer,
+      () => true,
+      (callback) => {
+        callbacks.push(callback);
+        return callbacks.length;
+      },
+      750,
+      () => {
+        if (target.retryTimer !== handle) return;
+        retry();
+      },
+    ) as number;
+    target.retryTimer = handle;
+
+    clearRetryTimer(target, () => undefined);
+    callbacks[0]?.();
+
+    expect(target.retryTimer).toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it('does not fire a retry after its peer identity becomes stale', () => {
     const callbacks: Array<() => void> = [];
     const peerA = { id: 'peer-a' };

@@ -16,6 +16,15 @@ export interface TimeoutScheduler {
   clear(handle: unknown): void;
 }
 
+export function clearRetryTimer(
+  target: { retryTimer: number | null },
+  clear: (handle: number) => void,
+): void {
+  if (target.retryTimer === null) return;
+  clear(target.retryTimer);
+  target.retryTimer = null;
+}
+
 export function schedulePeerRetry<Identity>(
   identity: Identity,
   isCurrent: (identity: Identity) => boolean,

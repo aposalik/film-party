@@ -21,6 +21,7 @@ import type {
 } from '../types.js';
 import {
   OrderedCurrentWork,
+  clearRetryTimer,
   recoverCurrentNegotiationFailure,
   resetVoiceAfterPeerReplacement,
   schedulePeerRetry,
@@ -257,10 +258,7 @@ function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources
 function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void> {
   if (session.peerReplacement) return session.peerReplacement;
 
-  if (session.retryTimer !== null) {
-    window.clearTimeout(session.retryTimer);
-    session.retryTimer = null;
-  }
+  clearRetryTimer(session, (handle) => window.clearTimeout(handle));
   const oldPeer = session.pc;
   const oldVoiceSession = session.voiceSession;
   const replacement = (async () => {
@@ -354,7 +352,7 @@ async function negotiate(session: Session): Promise<void> {
 }
 
 function scheduleNegotiationRetry(session: Session): void {
-  if (session.retryTimer !== null) window.clearTimeout(session.retryTimer);
+  clearRetryTimer(session, (handle) => window.clearTimeout(handle));
   if (session.negotiationRetries >= MAX_NEGOTIATION_RETRIES) {
     session.negotiating = false;
     notifyStatus(session.sessionNonce, 'error', 'WebRTC negotiation failed after retries');
@@ -387,6 +385,7 @@ async function applyRemoteAnswer(
   if (!isCurrent()) return;
   await peer.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
   if (!isCurrent()) return;
+  clearRetryTimer(session, (handle) => window.clearTimeout(handle));
   session.negotiating = false;
   session.negotiationRetries = 0;
   for (const candidate of session.remoteIce.splice(0)) {
@@ -589,7 +588,7 @@ async function stopSession(notify = true): Promise<void> {
   if (!session) return;
   activeSession = null;
   session.stopped = true;
-  if (session.retryTimer !== null) window.clearTimeout(session.retryTimer);
+  clearRetryTimer(session, (handle) => window.clearTimeout(handle));
   const cleanup = shutdownSessionResources({
     disposeVoice: () => session.voiceSession.dispose(),
     stopMovieTracks: () => {
