@@ -31,11 +31,16 @@ class ControlClient {
   ControlTransport? _transport;
   StreamSubscription<Object?>? _subscription;
   Future<void>? _closeFuture;
+  Future<void>? _disposeFuture;
   bool _closed = false;
+  bool _disposed = false;
 
   Stream<ServerEvent> get events => _events.stream;
 
   Future<void> connect(Uri socketUri, String token) async {
+    if (_disposed) {
+      throw StateError('Control client is disposed');
+    }
     if (_transport != null || _closeFuture != null) {
       throw StateError('Control client is already connected');
     }
@@ -45,12 +50,16 @@ class ControlClient {
     _transport = transport;
     try {
       await transport.ready;
-      if (!identical(_transport, transport)) {
+      if (_disposed || !identical(_transport, transport)) {
         throw StateError('Control connection was cancelled');
       }
       _subscription = transport.messages.listen(
         (raw) {
-          if (!identical(_transport, transport) || _events.isClosed) return;
+          if (_disposed ||
+              !identical(_transport, transport) ||
+              _events.isClosed) {
+            return;
+          }
           try {
             _events.add(decodeServerEvent(raw));
           } catch (error, stack) {
@@ -93,7 +102,7 @@ class ControlClient {
 
   void _send(String type, Map<String, dynamic> payload) {
     final transport = _transport;
-    if (transport == null || _closed) {
+    if (_disposed || transport == null || _closed) {
       throw StateError('Control socket is not connected');
     }
     transport.send(
@@ -179,11 +188,21 @@ class ControlClient {
     }
   }
 
-  Future<void> dispose() async {
+  Future<void> dispose() {
+    final inFlight = _disposeFuture;
+    if (inFlight != null) return inFlight;
+
+    _disposed = true;
+    final operation = _disposeOwnedResources();
+    _disposeFuture = operation;
+    return operation;
+  }
+
+  Future<void> _disposeOwnedResources() async {
     try {
       await close();
     } finally {
-      await _events.close();
+      if (!_events.isClosed) await _events.close();
     }
   }
 }

@@ -83,6 +83,55 @@ void main() {
     );
   });
 
+  test('connect after dispose fails without creating a transport', () async {
+    var transportsCreated = 0;
+    final client = ControlClient(
+      transportFactory: (_) {
+        transportsCreated += 1;
+        return FakeControlTransport();
+      },
+    );
+
+    await client.dispose();
+
+    await expectLater(
+      client.connect(socketUri, 'test-token'),
+      throwsA(isA<StateError>()),
+    );
+    expect(transportsCreated, 0);
+    expect(
+      () => client.sendVoiceState(enabled: true, muted: false),
+      throwsStateError,
+    );
+  });
+
+  test(
+    'dispose while ready is pending cleans transport and fails connect',
+    () async {
+      final readyGate = Completer<void>();
+      final transport = FakeControlTransport(readyGate: readyGate);
+      final client = clientFor([transport]);
+
+      final connecting = client.connect(socketUri, 'test-token');
+      await Future<void>.delayed(Duration.zero);
+      await client.dispose();
+
+      expect(transport.closeCalls, 1);
+      readyGate.complete();
+      await expectLater(connecting, throwsA(isA<StateError>()));
+    },
+  );
+
+  test('repeated dispose is idempotent and keeps events closed', () async {
+    final client = ControlClient();
+
+    final first = client.dispose();
+    final second = client.dispose();
+
+    await Future.wait([first, second]);
+    await expectLater(client.events, emitsDone);
+  });
+
   test('cleans up a failed ready and permits a successful retry', () async {
     final failed = FakeControlTransport(readyError: StateError('ready failed'));
     final retry = FakeControlTransport();
@@ -266,6 +315,7 @@ class FixedUuid extends Uuid {
 class FakeControlTransport implements ControlTransport {
   FakeControlTransport({
     this.readyError,
+    this.readyGate,
     this.sendError,
     this.closeError,
     this.cancelError,
@@ -278,6 +328,7 @@ class FakeControlTransport implements ControlTransport {
        );
 
   final Object? readyError;
+  final Completer<void>? readyGate;
   final Object? sendError;
   final Object? closeError;
   final Object? cancelError;
@@ -287,9 +338,11 @@ class FakeControlTransport implements ControlTransport {
   int closeCalls = 0;
 
   @override
-  Future<void> get ready => readyError == null
-      ? Future<void>.value()
-      : Future<void>.error(readyError!);
+  Future<void> get ready {
+    final error = readyError;
+    if (error != null) return Future<void>.error(error);
+    return readyGate?.future ?? Future<void>.value();
+  }
 
   @override
   Stream<Object?> get messages => _messages.stream;
