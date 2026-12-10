@@ -41,7 +41,7 @@ class WatchController extends ChangeNotifier {
   StreamSubscription<VoiceState>? _localVoiceSubscription;
   StreamSubscription<VoiceState>? _hostVoiceSubscription;
   StreamSubscription<double>? _hostVolumeSubscription;
-  StreamSubscription<void>? _voiceFailureSubscription;
+  StreamSubscription<WebRtcStateFailureSource>? _voiceFailureSubscription;
   InviteDetails? _lastInvite;
   Uri? _backend;
   String? _roomId;
@@ -55,6 +55,7 @@ class WatchController extends ChangeNotifier {
   int _nextAttemptId = 0;
   int _cleanupRevision = 0;
   int _hostVoiceRevision = 0;
+  int _hostVolumeCommandRevision = 0;
   bool _disposed = false;
   bool _authenticated = false;
   ({bool enabled, bool muted})? _lastPublishedVoice;
@@ -211,9 +212,16 @@ class WatchController extends ChangeNotifier {
       _selectedHostVoiceVolume = clampVoiceVolume(value);
       _notify();
     });
-    _voiceFailureSubscription = viewer.stateFailures.listen((_) {
+    _voiceFailureSubscription = viewer.stateFailures.listen((source) {
       if (!_isCurrentAttempt(attempt)) return;
-      voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
+      voiceError = switch (source) {
+        WebRtcStateFailureSource.localMicrophone =>
+          'Mikrofon kullanılamadı. Tekrar deneyin.',
+        WebRtcStateFailureSource.hostVoicePlayback =>
+          'Sunucu sesi kullanılamadı. Tekrar deneyin.',
+        WebRtcStateFailureSource.routing =>
+          'Medya yönlendirmesi kullanılamadı. Tekrar deneyin.',
+      };
       _notify();
     });
     _controlSubscription = _control.events.listen(
@@ -411,6 +419,7 @@ class WatchController extends ChangeNotifier {
     final attempt = _activeVoiceAttempt();
     if (attempt == null) return Future<void>.value();
     final oldEpoch = attempt.voiceEpoch;
+    if (oldEpoch.disabling) return oldEpoch.tail;
     if (!oldEpoch.desiredEnabled &&
         _localVoiceState.phase != VoicePhase.live &&
         _localVoiceState.phase != VoicePhase.muted &&
@@ -419,12 +428,16 @@ class WatchController extends ChangeNotifier {
     }
 
     oldEpoch.valid = false;
-    final epoch = _VoiceActionEpoch(attempt);
+    final epoch = _VoiceActionEpoch(attempt)
+      ..desiredEnabled =
+          oldEpoch.desiredEnabled ||
+          _localVoiceState.phase == VoicePhase.live ||
+          _localVoiceState.phase == VoicePhase.muted ||
+          _localVoiceState.phase == VoicePhase.requesting
+      ..desiredMuted = oldEpoch.desiredMuted || _localVoiceState.muted
+      ..disabling = true;
     attempt.voiceEpoch = epoch;
-    _localVoiceState = const VoiceState.initial();
-    _publishVoiceState(_localVoiceState, attempt);
     _beginVoiceAction(epoch);
-    _notify();
 
     late final Future<void> operation;
     try {
@@ -432,14 +445,23 @@ class WatchController extends ChangeNotifier {
     } catch (_) {
       operation = Future<void>.error(StateError('Voice disable failed'));
     }
-    epoch.tail = operation.then<void>((_) {}, onError: (_) {});
-    return operation
-        .catchError((Object _) {
-          if (_ownsVoiceEpoch(epoch)) {
-            voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
-          }
-        })
-        .whenComplete(() => _endVoiceAction(epoch));
+    final handled = operation.then<void>(
+      (_) {
+        if (!_ownsVoiceEpoch(epoch)) return;
+        epoch.desiredEnabled = false;
+        epoch.desiredMuted = false;
+        epoch.disabling = false;
+        _localVoiceState = const VoiceState.initial();
+        _publishVoiceState(_localVoiceState, attempt);
+      },
+      onError: (Object _) {
+        if (!_ownsVoiceEpoch(epoch)) return;
+        epoch.disabling = false;
+        voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
+      },
+    );
+    epoch.tail = handled.then<void>((_) {}, onError: (_) {});
+    return handled.whenComplete(() => _endVoiceAction(epoch));
   }
 
   Future<void> _queueVoiceAction(
@@ -481,12 +503,14 @@ class WatchController extends ChangeNotifier {
   Future<void> setHostVoiceVolume(num volume) async {
     final attempt = _activeVoiceAttempt();
     if (attempt == null || !canControlHostVoice) return;
+    final revision = ++_hostVolumeCommandRevision;
     _selectedHostVoiceVolume = clampVoiceVolume(volume);
     _notify();
     try {
       await viewer.setHostVoiceVolume(_selectedHostVoiceVolume);
     } catch (_) {
-      if (_isCurrentAttempt(attempt)) {
+      if (_isCurrentAttempt(attempt) &&
+          revision == _hostVolumeCommandRevision) {
         voiceError = 'Ses düzeyi ayarlanamadı. Tekrar deneyin.';
         _notify();
       }
@@ -656,22 +680,36 @@ class WatchController extends ChangeNotifier {
     }
 
     final operation = _cleanupTail.then((_) async {
-      await controlSubscription?.cancel();
-      await connectionSubscription?.cancel();
-      await iceSubscription?.cancel();
-      await localVoiceSubscription?.cancel();
-      await hostVoiceSubscription?.cancel();
-      await hostVolumeSubscription?.cancel();
-      await voiceFailureSubscription?.cancel();
-      await viewer.resetSession();
-      await _control.close();
-      try {
-        await wakelockReconcile;
-      } catch (_) {
-        // Platform may already be detached during shutdown.
+      Object? firstError;
+      StackTrace? firstStack;
+
+      Future<void> runStep(FutureOr<void> Function() step) async {
+        try {
+          await step();
+        } catch (error, stack) {
+          firstError ??= error;
+          firstStack ??= stack;
+        }
+      }
+
+      await runStep(() => controlSubscription?.cancel());
+      await runStep(() => connectionSubscription?.cancel());
+      await runStep(() => iceSubscription?.cancel());
+      await runStep(() => localVoiceSubscription?.cancel());
+      await runStep(() => hostVoiceSubscription?.cancel());
+      await runStep(() => hostVolumeSubscription?.cancel());
+      await runStep(() => voiceFailureSubscription?.cancel());
+      await runStep(viewer.resetSession);
+      await runStep(_control.close);
+      await runStep(() => wakelockReconcile);
+
+      if (firstError != null && firstStack != null) {
+        debugPrint(
+          'WatchTogether: cleanup completed with a recoverable error.',
+        );
       }
     });
-    _cleanupTail = operation.then<void>((_) {}, onError: (_) {});
+    _cleanupTail = operation;
     return _CleanupOperation(revision, operation);
   }
 
@@ -749,10 +787,23 @@ class WatchController extends ChangeNotifier {
   }
 
   Future<void> _disposeAsync(Future<void> cleanup) async {
-    await cleanup;
-    await _control.dispose();
-    await viewer.dispose();
-    _api.close();
+    var failed = false;
+
+    Future<void> runStep(FutureOr<void> Function() step) async {
+      try {
+        await step();
+      } catch (_) {
+        failed = true;
+      }
+    }
+
+    await runStep(() => cleanup);
+    await runStep(_control.dispose);
+    await runStep(viewer.dispose);
+    await runStep(_api.close);
+    if (failed) {
+      debugPrint('WatchTogether: disposal completed with a recoverable error.');
+    }
   }
 }
 
@@ -773,6 +824,7 @@ class _VoiceActionEpoch {
   bool valid = true;
   bool desiredEnabled = false;
   bool desiredMuted = false;
+  bool disabling = false;
   int pending = 0;
 }
 

@@ -176,12 +176,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData.dark(useMaterial3: true),
-        home: Scaffold(
-          body: ListenableBuilder(
-            listenable: harness.controller,
-            builder: (_, _) => VoiceControls(controller: harness.controller),
-          ),
-        ),
+        home: Scaffold(body: VoiceControls(controller: harness.controller)),
       ),
     );
 
@@ -254,6 +249,41 @@ void main() {
     expect(tester.takeException(), isNull);
     await harness.dispose(tester);
     semantics.dispose();
+  });
+
+  testWidgets('watch screen replaces controller listener without leaks', (
+    tester,
+  ) async {
+    final oldController = _TrackingController();
+    final newController = _TrackingController();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WatchScreen(controller: oldController, renderVideo: false),
+      ),
+    );
+    expect(oldController.listenerCount, 2);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WatchScreen(controller: newController, renderVideo: false),
+      ),
+    );
+    expect(oldController.listenerCount, 0);
+    expect(newController.listenerCount, 2);
+
+    oldController.emit();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(newController.listenerCount, 0);
+    newController.emit();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    oldController.dispose();
+    newController.dispose();
   });
 
   testWidgets('requesting voice disables actions without landscape overflow', (
@@ -474,3 +504,25 @@ class _WidgetViewer extends WebRtcViewer {
     await Future.wait([_local.close(), _host.close(), _volume.close()]);
   }
 }
+
+class _TrackingController extends WatchController {
+  _TrackingController() : super(enableWakelock: _noop, disableWakelock: _noop);
+
+  int listenerCount = 0;
+
+  @override
+  void addListener(VoidCallback listener) {
+    listenerCount += 1;
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    listenerCount -= 1;
+    super.removeListener(listener);
+  }
+
+  void emit() => notifyListeners();
+}
+
+Future<void> _noop() async {}

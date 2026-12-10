@@ -123,6 +123,52 @@ void main() {
     expect(control.voiceSends, isEmpty);
   });
 
+  test('disable keeps live privacy state until teardown succeeds', () async {
+    final gate = Completer<void>();
+    viewer.disableGates.add(gate);
+    await _join(controller, control);
+    await controller.enableMicrophone();
+
+    final disabling = controller.disableMicrophone();
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+    expect(controller.voiceActionPending, isTrue);
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+
+    gate.complete();
+    await disabling;
+
+    expect(controller.localVoiceState.phase, VoicePhase.off);
+    expect(controller.voiceActionPending, isFalse);
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: false, muted: false),
+    ]);
+  });
+
+  test(
+    'failed disable stays active without publishing off and retries',
+    () async {
+      viewer.disableFailures = 1;
+      await _join(controller, control);
+      await controller.enableMicrophone();
+
+      await controller.disableMicrophone();
+
+      expect(controller.localVoiceState.phase, VoicePhase.live);
+      expect(controller.voiceActionPending, isFalse);
+      expect(controller.voiceError, 'Mikrofon kullanılamadı. Tekrar deneyin.');
+      expect(control.voiceSends, [(enabled: true, muted: false)]);
+
+      await controller.disableMicrophone();
+
+      expect(viewer.disableCalls, 2);
+      expect(controller.localVoiceState.phase, VoicePhase.off);
+      expect(control.voiceSends.last, (enabled: false, muted: false));
+    },
+  );
+
   test(
     'leave cancels subscriptions and stale completion cannot publish',
     () async {
@@ -593,6 +639,110 @@ void main() {
     expect(controller.errorMessage, isNull);
   });
 
+  test('typed local and host failures use distinct safe messages', () async {
+    await _join(controller, control);
+
+    viewer.emitFailure(WebRtcStateFailureSource.localMicrophone);
+    await _flush();
+    expect(controller.voiceError, 'Mikrofon kullanılamadı. Tekrar deneyin.');
+
+    viewer.emitFailure(WebRtcStateFailureSource.hostVoicePlayback);
+    await _flush();
+    expect(controller.voiceError, 'Sunucu sesi kullanılamadı. Tekrar deneyin.');
+  });
+
+  test(
+    'older failed host volume request cannot overwrite newer success',
+    () async {
+      final oldRequest = Completer<void>();
+      viewer.volumeGates.add(oldRequest);
+      await _join(controller, control);
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      control.add(_voice(ActorRole.host, VoicePhase.live));
+      await _flush();
+
+      final old = controller.setHostVoiceVolume(.2);
+      final latest = controller.setHostVoiceVolume(.8);
+      await _flush();
+      oldRequest.completeError(StateError('raw volume failure'));
+      await Future.wait([old, latest]);
+
+      expect(controller.selectedHostVoiceVolume, .8);
+      expect(controller.voiceError, isNull);
+    },
+  );
+
+  test(
+    'cleanup failure does not block later steps or replacement join',
+    () async {
+      await _join(controller, control);
+      control.failEventCancel = true;
+      viewer.failConnectionCancel = true;
+      viewer.failIceCancel = true;
+      viewer.failLocalCancel = true;
+      viewer.failHostCancel = true;
+      viewer.failVolumeCancel = true;
+      viewer.failFailureCancel = true;
+      viewer.failReset = true;
+      control.failClose = true;
+      wakelock.failDisable = true;
+
+      final unhandled = <Object>[];
+      await runZonedGuarded(() async {
+        await controller.leave();
+      }, (error, _) => unhandled.add(error));
+
+      expect(viewer.resetCalls, 2);
+      expect(control.closeCalls, 2);
+      expect(wakelock.disableCalls, 1);
+      expect(control.eventCancelCalls, 1);
+      expect(viewer.connectionCancelCalls, 1);
+      expect(viewer.iceCancelCalls, 1);
+      expect(viewer.localCancelCalls, 1);
+      expect(viewer.hostCancelCalls, 1);
+      expect(viewer.volumeCancelCalls, 1);
+      expect(viewer.failureCancelCalls, 1);
+      expect(unhandled, isEmpty);
+
+      control.failEventCancel = false;
+      viewer.failConnectionCancel = false;
+      viewer.failIceCancel = false;
+      viewer.failLocalCancel = false;
+      viewer.failHostCancel = false;
+      viewer.failVolumeCancel = false;
+      viewer.failFailureCancel = false;
+      viewer.failReset = false;
+      control.failClose = false;
+      wakelock.failDisable = false;
+      await _join(controller, control);
+      expect(controller.phase, WatchPhase.watching);
+    },
+  );
+
+  test('unawaited dispose attempts every step without zone errors', () async {
+    await _join(controller, control);
+    control.failDispose = true;
+    viewer.failDispose = true;
+    api.failClose = true;
+    final unhandled = <Object>[];
+
+    runZonedGuarded(controller.dispose, (error, _) => unhandled.add(error));
+    await _flush();
+    await _flush();
+
+    expect(control.disposeCalls, 1);
+    expect(viewer.disposeCalls, 1);
+    expect(api.closeCalls, 1);
+    expect(unhandled, isEmpty);
+
+    controller = _makeController(
+      api = _FakeRoomApi(),
+      control = _FakeControlClient(),
+      viewer = _FakeViewer(),
+      wakelock = _FakeWakelock(),
+    );
+  });
+
   test('playback and chat remain intact while voice state changes', () async {
     await _join(controller, control);
     control.add(PresenceSnapshot('connected', _now, true, true));
@@ -682,6 +832,8 @@ Future<void> _flush() => Future<void>.delayed(Duration.zero);
 class _FakeRoomApi extends RoomApi {
   final List<Completer<JoinedRoom>> joinGates = [];
   final List<Completer<List<IceServerConfig>>> turnGates = [];
+  bool failClose = false;
+  int closeCalls = 0;
 
   @override
   Future<JoinedRoom> join(
@@ -708,7 +860,10 @@ class _FakeRoomApi extends RoomApi {
   }
 
   @override
-  void close() {}
+  void close() {
+    closeCalls += 1;
+    if (failClose) throw StateError('raw api close failure');
+  }
 }
 
 class _FakeControlClient extends ControlClient {
@@ -717,9 +872,19 @@ class _FakeControlClient extends ControlClient {
   final List<({bool enabled, bool muted})> voiceSends = [];
   final List<Completer<void>> connectGates = [];
   final List<String> connectTokens = [];
+  bool failClose = false;
+  bool failDispose = false;
+  bool failEventCancel = false;
+  int closeCalls = 0;
+  int disposeCalls = 0;
+  int eventCancelCalls = 0;
 
   @override
-  Stream<ServerEvent> get events => _events.stream;
+  Stream<ServerEvent> get events => _CancelFailingStream(
+    _events.stream,
+    onCancel: () => eventCancelCalls += 1,
+    shouldFail: () => failEventCancel,
+  );
 
   void add(ServerEvent event) => _events.add(event);
   void addError(Object error) => _events.addError(error);
@@ -736,35 +901,67 @@ class _FakeControlClient extends ControlClient {
   }
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    closeCalls += 1;
+    if (failClose) throw StateError('raw close failure');
+  }
 
   @override
-  Future<void> dispose() async => _events.close();
+  Future<void> dispose() async {
+    disposeCalls += 1;
+    await _events.close();
+    if (failDispose) throw StateError('raw control dispose failure');
+  }
 }
 
 class _FakeViewer extends WebRtcViewer {
-  final StreamController<VoiceState> _local =
-      StreamController<VoiceState>.broadcast(sync: true);
-  final StreamController<VoiceState> _host =
-      StreamController<VoiceState>.broadcast(sync: true);
-  final StreamController<double> _volumes = StreamController<double>.broadcast(
+  final StreamController<String> _connections = StreamController.broadcast(
     sync: true,
   );
-  final StreamController<void> _failures = StreamController<void>.broadcast(
+  final StreamController<String> _ices = StreamController.broadcast(sync: true);
+  final StreamController<VoiceState> _local = StreamController.broadcast(
     sync: true,
   );
+  final StreamController<VoiceState> _host = StreamController.broadcast(
+    sync: true,
+  );
+  final StreamController<double> _volumes = StreamController.broadcast(
+    sync: true,
+  );
+  final StreamController<WebRtcStateFailureSource> _failures =
+      StreamController.broadcast(sync: true);
   final List<VoiceState> appliedHostStates = [];
   final List<double> volumeRequests = [];
   final List<Completer<void>> initializeGates = [];
   final List<Completer<void>> enableGates = [];
   final List<Completer<void>> muteGates = [];
   final List<Completer<void>> hostApplyGates = [];
+  final List<Completer<void>> disableGates = [];
+  final List<Completer<void>> volumeGates = [];
   VoicePhase enableResult = VoicePhase.live;
   Completer<void>? enableGate;
   int enableCalls = 0;
   int initializeCalls = 0;
+  int disableCalls = 0;
+  int disableFailures = 0;
+  int resetCalls = 0;
+  int disposeCalls = 0;
+  int connectionCancelCalls = 0;
+  int iceCancelCalls = 0;
+  int localCancelCalls = 0;
+  int hostCancelCalls = 0;
+  int volumeCancelCalls = 0;
+  int failureCancelCalls = 0;
   int _mediaGeneration = 0;
   bool failHostApply = false;
+  bool failReset = false;
+  bool failDispose = false;
+  bool failConnectionCancel = false;
+  bool failIceCancel = false;
+  bool failLocalCancel = false;
+  bool failHostCancel = false;
+  bool failVolumeCancel = false;
+  bool failFailureCancel = false;
 
   bool get hasVoiceListeners =>
       _local.hasListener ||
@@ -773,13 +970,41 @@ class _FakeViewer extends WebRtcViewer {
       _failures.hasListener;
 
   @override
-  Stream<VoiceState> get localVoiceStates => _local.stream;
+  Stream<String> get connectionStates => _CancelFailingStream(
+    _connections.stream,
+    onCancel: () => connectionCancelCalls += 1,
+    shouldFail: () => failConnectionCancel,
+  );
   @override
-  Stream<VoiceState> get hostVoiceStates => _host.stream;
+  Stream<String> get iceStates => _CancelFailingStream(
+    _ices.stream,
+    onCancel: () => iceCancelCalls += 1,
+    shouldFail: () => failIceCancel,
+  );
   @override
-  Stream<double> get hostVoiceVolumes => _volumes.stream;
+  Stream<VoiceState> get localVoiceStates => _CancelFailingStream(
+    _local.stream,
+    onCancel: () => localCancelCalls += 1,
+    shouldFail: () => failLocalCancel,
+  );
   @override
-  Stream<void> get stateFailures => _failures.stream;
+  Stream<VoiceState> get hostVoiceStates => _CancelFailingStream(
+    _host.stream,
+    onCancel: () => hostCancelCalls += 1,
+    shouldFail: () => failHostCancel,
+  );
+  @override
+  Stream<double> get hostVoiceVolumes => _CancelFailingStream(
+    _volumes.stream,
+    onCancel: () => volumeCancelCalls += 1,
+    shouldFail: () => failVolumeCancel,
+  );
+  @override
+  Stream<WebRtcStateFailureSource> get stateFailures => _CancelFailingStream(
+    _failures.stream,
+    onCancel: () => failureCancelCalls += 1,
+    shouldFail: () => failFailureCancel,
+  );
 
   @override
   Future<void> initialize(List<IceServerConfig> turnServers) async {
@@ -801,7 +1026,7 @@ class _FakeViewer extends WebRtcViewer {
     _local.add(VoiceState(phase: enableResult));
     if (enableResult == VoicePhase.denied ||
         enableResult == VoicePhase.unavailable) {
-      _failures.add(null);
+      _failures.add(WebRtcStateFailureSource.localMicrophone);
     }
   }
 
@@ -815,6 +1040,12 @@ class _FakeViewer extends WebRtcViewer {
 
   @override
   Future<void> disableMicrophone() async {
+    disableCalls += 1;
+    if (disableGates.isNotEmpty) await disableGates.removeAt(0).future;
+    if (disableFailures > 0) {
+      disableFailures -= 1;
+      throw StateError('raw disable failure');
+    }
     _mediaGeneration += 1;
     _local.add(const VoiceState.initial());
   }
@@ -832,26 +1063,98 @@ class _FakeViewer extends WebRtcViewer {
     final value = clampVoiceVolume(volume);
     volumeRequests.add(value);
     _volumes.add(value);
+    if (volumeGates.isNotEmpty) await volumeGates.removeAt(0).future;
   }
 
   void emitLocal(VoicePhase phase) => _local.add(VoiceState(phase: phase));
   void emitHost(VoicePhase phase) => _host.add(VoiceState(phase: phase));
-  void emitFailure() => _failures.add(null);
+  void emitFailure([
+    WebRtcStateFailureSource source = WebRtcStateFailureSource.localMicrophone,
+  ]) => _failures.add(source);
 
   @override
   Future<void> resetSession() async {
+    resetCalls += 1;
     _mediaGeneration += 1;
+    if (failReset) throw StateError('raw reset failure');
   }
 
   @override
   Future<void> dispose() async {
+    disposeCalls += 1;
     await Future.wait([
+      _connections.close(),
+      _ices.close(),
       _local.close(),
       _host.close(),
       _volumes.close(),
       _failures.close(),
     ]);
+    if (failDispose) throw StateError('raw viewer dispose failure');
   }
+}
+
+class _CancelFailingStream<T> extends Stream<T> {
+  const _CancelFailingStream(
+    this.source, {
+    required this.onCancel,
+    required this.shouldFail,
+  });
+
+  final Stream<T> source;
+  final void Function() onCancel;
+  final bool Function() shouldFail;
+
+  @override
+  StreamSubscription<T> listen(
+    void Function(T event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _CancelFailingSubscription(
+    source.listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    ),
+    onCancel: onCancel,
+    shouldFail: shouldFail,
+  );
+}
+
+class _CancelFailingSubscription<T> implements StreamSubscription<T> {
+  const _CancelFailingSubscription(
+    this.delegate, {
+    required this.onCancel,
+    required this.shouldFail,
+  });
+
+  final StreamSubscription<T> delegate;
+  final void Function() onCancel;
+  final bool Function() shouldFail;
+
+  @override
+  Future<void> cancel() async {
+    onCancel();
+    await delegate.cancel();
+    if (shouldFail()) throw StateError('raw subscription cancel failure');
+  }
+
+  @override
+  void onData(void Function(T data)? handleData) => delegate.onData(handleData);
+  @override
+  void onError(Function? handleError) => delegate.onError(handleError);
+  @override
+  void onDone(void Function()? handleDone) => delegate.onDone(handleDone);
+  @override
+  void pause([Future<void>? resumeSignal]) => delegate.pause(resumeSignal);
+  @override
+  void resume() => delegate.resume();
+  @override
+  bool get isPaused => delegate.isPaused;
+  @override
+  Future<E> asFuture<E>([E? futureValue]) => delegate.asFuture(futureValue);
 }
 
 class _FakeWakelock {
@@ -860,6 +1163,7 @@ class _FakeWakelock {
   int enableCalls = 0;
   int disableCalls = 0;
   bool enabled = false;
+  bool failDisable = false;
 
   Future<void> enable() async {
     enableCalls += 1;
@@ -870,6 +1174,7 @@ class _FakeWakelock {
   Future<void> disable() async {
     disableCalls += 1;
     if (disableGates.isNotEmpty) await disableGates.removeAt(0).future;
+    if (failDisable) throw StateError('raw wakelock failure');
     enabled = false;
   }
 }

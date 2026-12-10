@@ -11,6 +11,7 @@ import 'serial_operation_queue.dart';
 import 'webrtc_viewer_dependencies.dart';
 
 export 'webrtc_viewer_dependencies.dart';
+export 'local_voice_session.dart' show WebRtcStateFailureSource;
 
 class WebRtcViewer {
   WebRtcViewer({
@@ -46,7 +47,8 @@ class WebRtcViewer {
       StreamController.broadcast();
   final StreamController<VoiceState> _localVoiceStates =
       StreamController.broadcast();
-  final StreamController<void> _stateFailures = StreamController.broadcast();
+  final StreamController<WebRtcStateFailureSource> _stateFailures =
+      StreamController.broadcast();
   late final LocalVoiceSession _localVoice;
   final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
   final SerialOperationQueue _lifecycleQueue = SerialOperationQueue();
@@ -78,7 +80,7 @@ class WebRtcViewer {
   Stream<VoiceState> get hostVoiceStates => _hostVoiceStates.stream;
   Stream<double> get hostVoiceVolumes => _hostVoiceVolumes.stream;
   Stream<VoiceState> get localVoiceStates => _localVoiceStates.stream;
-  Stream<void> get stateFailures => _stateFailures.stream;
+  Stream<WebRtcStateFailureSource> get stateFailures => _stateFailures.stream;
   RTCRtpTransceiver? get movieVideoTransceiver => _movieVideoTransceiver;
   RTCRtpTransceiver? get movieAudioTransceiver => _movieAudioTransceiver;
   RTCRtpTransceiver? get hostVoiceTransceiver => _hostVoiceTransceiver;
@@ -109,7 +111,7 @@ class WebRtcViewer {
   ) async {
     final teardownErrors = await _teardownOwnedPeer();
     if (teardownErrors.isNotEmpty) {
-      _publishStateFailure();
+      _publishStateFailure(WebRtcStateFailureSource.routing);
       if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
       throw StateError('WebRTC cleanup failed');
     }
@@ -121,7 +123,7 @@ class WebRtcViewer {
         _rendererInitialized = true;
       } catch (_) {
         if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
-        _publishStateFailure();
+        _publishStateFailure(WebRtcStateFailureSource.routing);
         throw StateError('WebRTC initialization failed');
       }
       if (!_isLifecycleGenerationCurrent(generation)) return;
@@ -199,7 +201,7 @@ class WebRtcViewer {
         _recordDeferredLifecycleErrors(cleanupErrors);
       }
       if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
-      _publishStateFailure();
+      _publishStateFailure(WebRtcStateFailureSource.routing);
       throw StateError('WebRTC initialization failed');
     }
   }
@@ -241,7 +243,7 @@ class WebRtcViewer {
       await operation;
     } catch (_) {
       if (_ownsPeer(peer, generation) && !_stateFailures.isClosed) {
-        _publishStateFailure();
+        _publishStateFailure(WebRtcStateFailureSource.routing);
       }
     } finally {
       _hostTrackRoutes.remove(operation);
@@ -404,7 +406,7 @@ class WebRtcViewer {
             revision != null &&
             _ownsHostVolumeRequest(track, generation, revision)) {
           _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
-          _publishStateFailure();
+          _publishStateFailure(WebRtcStateFailureSource.hostVoicePlayback);
         }
       }
     });
@@ -421,8 +423,8 @@ class WebRtcViewer {
       _hostVolumeRevision == revision &&
       identical(_hostVoiceTrack, track);
 
-  void _publishStateFailure() {
-    if (!_stateFailures.isClosed) _stateFailures.add(null);
+  void _publishStateFailure(WebRtcStateFailureSource source) {
+    if (!_stateFailures.isClosed) _stateFailures.add(source);
   }
 
   Future<String> acceptOffer(String sdp) {
@@ -536,7 +538,7 @@ class WebRtcViewer {
       final errors = await _teardownOwnedPeer();
       if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
       if (errors.isNotEmpty) {
-        _publishStateFailure();
+        _publishStateFailure(WebRtcStateFailureSource.routing);
         throw StateError('WebRTC cleanup failed');
       }
     });
@@ -659,7 +661,7 @@ class WebRtcViewer {
   void _recordDeferredLifecycleErrors(List<Object> errors) {
     if (errors.isEmpty) return;
     _deferredLifecycleErrors.addAll(errors);
-    _publishStateFailure();
+    _publishStateFailure(WebRtcStateFailureSource.routing);
   }
 
   bool _isLifecycleGenerationCurrent(int generation) =>
@@ -702,7 +704,9 @@ class WebRtcViewer {
       }
     }
     _rendererInitialized = false;
-    if (errors.isNotEmpty) _publishStateFailure();
+    if (errors.isNotEmpty) {
+      _publishStateFailure(WebRtcStateFailureSource.routing);
+    }
 
     await _closeController(_connectionStates, errors);
     await _closeController(_iceStates, errors);

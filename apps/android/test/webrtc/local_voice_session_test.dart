@@ -24,7 +24,10 @@ void main() {
       setMicrophoneMute: mute.call,
       isPermissionFailure: (error) => error is _PermissionFailure,
       onState: states.add,
-      onFailure: () => failures += 1,
+      onFailure: (source) {
+        expect(source, WebRtcStateFailureSource.localMicrophone);
+        failures += 1;
+      },
     )..bindSender(sender);
   });
 

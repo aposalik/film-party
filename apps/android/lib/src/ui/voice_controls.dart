@@ -9,7 +9,12 @@ class VoiceControls extends StatelessWidget {
   final WatchController controller;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: controller,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final local = controller.localVoiceState;
     final active = controller.phase == WatchPhase.watching;
     final pending =

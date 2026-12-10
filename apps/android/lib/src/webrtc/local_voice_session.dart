@@ -6,6 +6,8 @@ import '../../models/voice_state.dart';
 import 'serial_operation_queue.dart';
 import 'webrtc_viewer_dependencies.dart';
 
+enum WebRtcStateFailureSource { localMicrophone, hostVoicePlayback, routing }
+
 class LocalVoiceSession {
   LocalVoiceSession({
     required this.getUserMedia,
@@ -28,7 +30,7 @@ class LocalVoiceSession {
   final MicrophoneMuteSetter setMicrophoneMute;
   final PermissionFailureClassifier isPermissionFailure;
   final void Function(VoiceState state) onState;
-  final void Function() onFailure;
+  final void Function(WebRtcStateFailureSource source) onFailure;
   final Expando<bool> _stoppedTracks = Expando<bool>('stopped tracks');
   final Expando<Future<void>> _streamCleanup = Expando<Future<void>>(
     'stream cleanup',
@@ -448,6 +450,6 @@ class LocalVoiceSession {
     _state = state;
     if (_disposed) return;
     onState(state);
-    if (failure) onFailure();
+    if (failure) onFailure(WebRtcStateFailureSource.localMicrophone);
   }
 }

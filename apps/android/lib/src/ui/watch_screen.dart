@@ -44,6 +44,15 @@ class _WatchScreenState extends State<WatchScreen> {
     });
   }
 
+  @override
+  void didUpdateWidget(covariant WatchScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.controller, widget.controller)) return;
+    oldWidget.controller.removeListener(_refresh);
+    widget.controller.addListener(_refresh);
+    _lastSeenChatCount = widget.controller.chat.length;
+  }
+
   void _refresh() {
     if (mounted) setState(() {});
   }

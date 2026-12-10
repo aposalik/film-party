@@ -308,7 +308,7 @@ void main() {
     () async {
       await viewer.initialize(const []);
       renderer.failSetStream = true;
-      final failures = <void>[];
+      final failures = <WebRtcStateFailureSource>[];
       final unhandled = <Object>[];
       final subscription = viewer.stateFailures.listen(failures.add);
       final event = RTCTrackEvent(
@@ -324,7 +324,7 @@ void main() {
       await _flushMicrotasks();
 
       expect(unhandled, isEmpty);
-      expect(failures, hasLength(1));
+      expect(failures, [WebRtcStateFailureSource.routing]);
       await subscription.cancel();
       renderer.failSetStream = false;
     },
@@ -682,7 +682,7 @@ void main() {
     await viewer.initialize(const []);
     final oldVoice = _FakeTrack('audio');
     final newVoice = _FakeTrack('audio');
-    final failures = <void>[];
+    final failures = <WebRtcStateFailureSource>[];
     final failureSubscription = viewer.stateFailures.listen(failures.add);
 
     final arrival = peer.emitTrack(
@@ -799,7 +799,7 @@ void main() {
 
   test('volume plugin failure becomes generic unavailable state', () async {
     volume.fail = true;
-    final failures = <void>[];
+    final failures = <WebRtcStateFailureSource>[];
     final subscription = viewer.stateFailures.listen(failures.add);
     await viewer.initialize(const []);
     final voice = _FakeTrack('audio');
@@ -808,7 +808,7 @@ void main() {
     await _flushMicrotasks();
 
     expect(viewer.hostVoiceState.phase, VoicePhase.unavailable);
-    expect(failures, hasLength(1));
+    expect(failures, [WebRtcStateFailureSource.hostVoicePlayback]);
     await subscription.cancel();
   });
 }
