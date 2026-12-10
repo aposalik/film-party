@@ -1,9 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watch_together/app.dart';
+import 'package:watch_together/models/voice_state.dart';
 import 'package:watch_together/src/controller/watch_controller.dart';
+import 'package:watch_together/src/invite/invite_parser.dart';
+import 'package:watch_together/src/network/control_client.dart';
+import 'package:watch_together/src/network/room_api.dart';
+import 'package:watch_together/src/protocol/protocol.dart';
 import 'package:watch_together/src/ui/join_screen.dart';
 import 'package:watch_together/src/ui/watch_screen.dart';
+import 'package:watch_together/src/webrtc/webrtc_viewer.dart';
 
 void main() {
   testWidgets('join UI derives backend and validates invite', (tester) async {
@@ -61,6 +69,10 @@ void main() {
 
     expect(find.byKey(const Key('timeline')), findsOneWidget);
     expect(find.byKey(const Key('playPauseButton')), findsOneWidget);
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).onChanged,
+      isNull,
+    );
     expect(find.text('Film akışı bekleniyor…'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -88,6 +100,91 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('voice controls are compact, explicit and never auto capture', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(411, 914));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final harness = await _VoiceHarness.create();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: WatchScreen(controller: harness.controller, renderVideo: false),
+      ),
+    );
+    expect(find.text('Kapalı'), findsWidgets);
+    expect(find.byKey(const Key('voiceMicButton')), findsOneWidget);
+    expect(find.byKey(const Key('voiceDisableButton')), findsNothing);
+    expect(find.byKey(const Key('hostVoiceVolume')), findsOneWidget);
+    expect(harness.viewer.enableCalls, 0);
+    expect(tester.takeException(), isNull);
+
+    harness.viewer.emitLocal(VoicePhase.denied);
+    await tester.pump();
+    expect(find.text('İzin reddedildi'), findsOneWidget);
+    expect(find.byKey(const Key('voiceError')), findsOneWidget);
+    harness.viewer.emitLocal(VoicePhase.unavailable);
+    await tester.pump();
+    expect(find.text('Kullanılamıyor'), findsOneWidget);
+    await harness.controller.enableMicrophone();
+    await harness.controller.muteMicrophone();
+    await tester.pump();
+    expect(find.text('Sessiz'), findsWidgets);
+    await harness.controller.disableMicrophone();
+
+    harness.viewer.emitHost(VoicePhase.muted);
+    harness.viewer.emitVolume(.42);
+    await tester.pump();
+    expect(find.text('Sessiz'), findsWidgets);
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).value,
+      .42,
+    );
+
+    harness.viewer.emitHost(VoicePhase.off);
+    await tester.pump();
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).value,
+      .42,
+    );
+    expect(tester.takeException(), isNull);
+    await harness.dispose(tester);
+  });
+
+  testWidgets('requesting voice disables actions without landscape overflow', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(800, 360));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final harness = await _VoiceHarness.create();
+    harness.viewer.enableGate = Completer<void>();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: WatchScreen(controller: harness.controller, renderVideo: false),
+      ),
+    );
+    await tester.tap(find.byKey(const Key('voiceMicButton')));
+    await tester.pump();
+
+    expect(find.text('İzin bekleniyor'), findsWidgets);
+    final micButton = tester.widget<FilledButton>(
+      find.byKey(const Key('voiceMicButton')),
+    );
+    expect(micButton.onPressed, isNull);
+    expect(find.byKey(const Key('voiceDisableButton')), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    harness.viewer.enableGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Açık'), findsWidgets);
+    expect(tester.takeException(), isNull);
+    await harness.dispose(tester);
+  });
+
   testWidgets('opening splash animates and transitions to join screen', (
     tester,
   ) async {
@@ -105,4 +202,125 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
+}
+
+final _testNow = DateTime(2026, 12, 10);
+
+class _VoiceHarness {
+  _VoiceHarness(this.controller, this.control, this.viewer);
+
+  final WatchController controller;
+  final _WidgetControl control;
+  final _WidgetViewer viewer;
+
+  static Future<_VoiceHarness> create() async {
+    final control = _WidgetControl();
+    final viewer = _WidgetViewer();
+    final controller = WatchController(
+      api: _WidgetApi(),
+      control: control,
+      viewer: viewer,
+      enableWakelock: () async {},
+      disableWakelock: () async {},
+    );
+    await controller.join(
+      InviteDetails(
+        backend: Uri.parse('https://example.test'),
+        roomId: '123e4567-e89b-42d3-a456-426614174000',
+        inviteToken: 'invite',
+      ),
+    );
+    control.add(
+      SessionAuthenticated('auth', _testNow, 'viewer', ActorRole.viewer),
+    );
+    return _VoiceHarness(controller, control, viewer);
+  }
+
+  Future<void> dispose(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  }
+}
+
+class _WidgetApi extends RoomApi {
+  @override
+  Future<JoinedRoom> join(
+    Uri backend,
+    String roomId,
+    String inviteToken,
+  ) async =>
+      JoinedRoom(roomId: roomId, viewerToken: 'token', actorId: 'viewer');
+  @override
+  Future<List<IceServerConfig>> turnCredentials(
+    Uri backend,
+    String roomId,
+    String viewerToken,
+  ) async => const [];
+  @override
+  void close() {}
+}
+
+class _WidgetControl extends ControlClient {
+  final StreamController<ServerEvent> _controller =
+      StreamController<ServerEvent>.broadcast(sync: true);
+  @override
+  Stream<ServerEvent> get events => _controller.stream;
+  void add(ServerEvent event) => _controller.add(event);
+  @override
+  Future<void> connect(Uri socketUri, String token) async {}
+  @override
+  void sendVoiceState({required bool enabled, required bool muted}) {}
+  @override
+  Future<void> close() async {}
+  @override
+  Future<void> dispose() => _controller.close();
+}
+
+class _WidgetViewer extends WebRtcViewer {
+  final StreamController<VoiceState> _local =
+      StreamController<VoiceState>.broadcast(sync: true);
+  final StreamController<VoiceState> _host =
+      StreamController<VoiceState>.broadcast(sync: true);
+  final StreamController<double> _volume = StreamController<double>.broadcast(
+    sync: true,
+  );
+  int enableCalls = 0;
+  Completer<void>? enableGate;
+
+  @override
+  Stream<VoiceState> get localVoiceStates => _local.stream;
+  @override
+  Stream<VoiceState> get hostVoiceStates => _host.stream;
+  @override
+  Stream<double> get hostVoiceVolumes => _volume.stream;
+  @override
+  Future<void> initialize(List<IceServerConfig> turnServers) async {}
+  @override
+  Future<void> enableMicrophone() async {
+    enableCalls += 1;
+    _local.add(const VoiceState(phase: VoicePhase.requesting));
+    await enableGate?.future;
+    _local.add(const VoiceState(phase: VoicePhase.live));
+  }
+
+  @override
+  Future<void> setMicrophoneMuted(bool muted) async =>
+      _local.add(VoiceState(phase: muted ? VoicePhase.muted : VoicePhase.live));
+  @override
+  Future<void> disableMicrophone() async =>
+      _local.add(const VoiceState.initial());
+  @override
+  Future<void> applyHostVoiceState(VoiceState state) async => _host.add(state);
+  @override
+  Future<void> setHostVoiceVolume(num value) async =>
+      _volume.add(clampVoiceVolume(value));
+  void emitLocal(VoicePhase phase) => _local.add(VoiceState(phase: phase));
+  void emitHost(VoicePhase phase) => _host.add(VoiceState(phase: phase));
+  void emitVolume(double value) => _volume.add(value);
+  @override
+  Future<void> resetSession() async {}
+  @override
+  Future<void> dispose() async {
+    await Future.wait([_local.close(), _host.close(), _volume.close()]);
+  }
 }

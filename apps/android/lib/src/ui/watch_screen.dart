@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import '../../models/voice_state.dart';
 import '../controller/watch_controller.dart';
 import '../protocol/protocol.dart';
 
@@ -32,6 +33,7 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_refresh);
     _lastSeenChatCount = widget.controller.chat.length;
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted &&
@@ -39,6 +41,10 @@ class _WatchScreenState extends State<WatchScreen> {
         setState(() {});
       }
     });
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _toggleFullscreen() async {
@@ -59,6 +65,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_refresh);
     _clock?.cancel();
     _chat.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -76,8 +83,6 @@ class _WatchScreenState extends State<WatchScreen> {
       0,
       99,
     );
-    final showHeaderTitle = MediaQuery.sizeOf(context).width >= 600;
-
     return Scaffold(
       key: _scaffoldKey,
       backgroundColor: Colors.black,
@@ -85,31 +90,33 @@ class _WatchScreenState extends State<WatchScreen> {
           ? null
           : AppBar(
               titleSpacing: 16,
-              title: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: controller.phase == WatchPhase.watching
-                          ? const Color(0xff34d399)
-                          : const Color(0xfffbbf24),
-                    ),
-                  ),
-                  if (showHeaderTitle) ...[
-                    const SizedBox(width: 10),
-                    const Text(
-                      'Watch Together',
-                      key: Key('watchHeaderTitle'),
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
+              title: LayoutBuilder(
+                builder: (context, constraints) => Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: controller.phase == WatchPhase.watching
+                            ? const Color(0xff34d399)
+                            : const Color(0xfffbbf24),
                       ),
                     ),
+                    if (constraints.maxWidth >= 180) ...[
+                      const SizedBox(width: 10),
+                      const Text(
+                        'Watch Together',
+                        key: Key('watchHeaderTitle'),
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
               actions: [
                 _StatusBadge(
@@ -334,31 +341,22 @@ class _Controls extends StatelessWidget {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Text(
-                    _format(position),
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  Expanded(
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 3.5,
-                        thumbShape: const RoundSliderThumbShape(
-                          enabledThumbRadius: 6.5,
-                        ),
-                        overlayShape: const RoundSliderOverlayShape(
-                          overlayRadius: 14,
-                        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      _format(position),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
+                    ),
+                    Expanded(
                       child: Slider(
                         key: const Key('timeline'),
                         value: value.clamp(0, max),
@@ -373,83 +371,82 @@ class _Controls extends StatelessWidget {
                             : null,
                       ),
                     ),
-                  ),
-                  Text(
-                    durationMs == null
-                        ? '--:--'
-                        : _format(Duration(milliseconds: durationMs)),
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: Colors.white.withValues(alpha: 0.7),
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  IconButton(
-                    tooltip: '10 saniye geri',
-                    onPressed: controller.canControl
-                        ? () => controller.seek(
-                            position - const Duration(seconds: 10),
-                          )
-                        : null,
-                    icon: const Icon(Icons.replay_10_rounded, size: 28),
-                  ),
-                  const SizedBox(width: 16),
-                  FilledButton.tonalIcon(
-                    key: const Key('playPauseButton'),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
-                        vertical: 14,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(999),
+                    Text(
+                      durationMs == null
+                          ? '--:--'
+                          : _format(Duration(milliseconds: durationMs)),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: Colors.white.withValues(alpha: 0.7),
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
-                    onPressed: controller.canControl
-                        ? controller.playPause
-                        : null,
-                    icon: Icon(
-                      isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 26,
-                    ),
-                    label: Text(
-                      isPlaying ? 'Duraklat' : 'Oynat',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  IconButton(
-                    tooltip: '10 saniye ileri',
-                    onPressed: controller.canControl
-                        ? () => controller.seek(
-                            position + const Duration(seconds: 10),
-                          )
-                        : null,
-                    icon: const Icon(Icons.forward_10_rounded, size: 28),
-                  ),
-                ],
-              ),
-              if (controller.errorMessage != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: Text(
-                    controller.errorMessage!,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                      fontSize: 12.5,
-                    ),
-                  ),
+                  ],
                 ),
-            ],
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      tooltip: '10 saniye geri',
+                      onPressed: controller.canControl
+                          ? () => controller.seek(
+                              position - const Duration(seconds: 10),
+                            )
+                          : null,
+                      icon: const Icon(Icons.replay_10_rounded, size: 26),
+                    ),
+                    const SizedBox(width: 12),
+                    FilledButton.tonalIcon(
+                      key: const Key('playPauseButton'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                      onPressed: controller.canControl
+                          ? controller.playPause
+                          : null,
+                      icon: Icon(
+                        isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 24,
+                      ),
+                      label: Text(
+                        isPlaying ? 'Duraklat' : 'Oynat',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    IconButton(
+                      tooltip: '10 saniye ileri',
+                      onPressed: controller.canControl
+                          ? () => controller.seek(
+                              position + const Duration(seconds: 10),
+                            )
+                          : null,
+                      icon: const Icon(Icons.forward_10_rounded, size: 26),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _VoiceControls(controller: controller),
+                if (controller.errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      controller.errorMessage!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -466,6 +463,211 @@ class _Controls extends StatelessWidget {
         : '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 }
+
+class _VoiceControls extends StatelessWidget {
+  const _VoiceControls({required this.controller});
+  final WatchController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final local = controller.localVoiceState;
+    final active = controller.phase == WatchPhase.watching;
+    final pending =
+        controller.voiceActionPending || local.phase == VoicePhase.requesting;
+    final canDisable =
+        active &&
+        (local.phase == VoicePhase.live ||
+            local.phase == VoicePhase.muted ||
+            local.phase == VoicePhase.requesting);
+    final primary = switch (local.phase) {
+      VoicePhase.live => ('Sessize al', Icons.mic_off_rounded),
+      VoicePhase.muted => ('Sesi aç', Icons.mic_rounded),
+      _ => ('Mikrofonu aç', Icons.mic_none_rounded),
+    };
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xff111722),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.graphic_eq_rounded,
+                size: 18,
+                color: Color(0xff7c9cff),
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'SES KANALI',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.2,
+                    color: Color(0xff94a3b8),
+                  ),
+                ),
+              ),
+              _VoiceChip(
+                label: _voiceLabel(local.phase),
+                active: local.phase == VoicePhase.live,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  label: '${primary.$1}. Mikrofon ${_voiceLabel(local.phase)}',
+                  child: Tooltip(
+                    message: primary.$1,
+                    child: FilledButton.icon(
+                      key: const Key('voiceMicButton'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      onPressed: !active || pending
+                          ? null
+                          : switch (local.phase) {
+                              VoicePhase.live => controller.muteMicrophone,
+                              VoicePhase.muted => controller.unmuteMicrophone,
+                              _ => controller.enableMicrophone,
+                            },
+                      icon: pending
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(primary.$2, size: 20),
+                      label: Text(
+                        local.phase == VoicePhase.requesting
+                            ? 'İzin bekleniyor'
+                            : primary.$1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (canDisable) ...[
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Mikrofonu tamamen kapat',
+                  child: IconButton.outlined(
+                    key: const Key('voiceDisableButton'),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 48,
+                      height: 48,
+                    ),
+                    onPressed: controller.disableMicrophone,
+                    icon: const Icon(
+                      Icons.power_settings_new_rounded,
+                      size: 20,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const Icon(Icons.campaign_outlined, size: 20),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 58,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Sunucu',
+                      style: TextStyle(fontSize: 11, color: Color(0xff94a3b8)),
+                    ),
+                    Text(
+                      _voiceLabel(controller.hostVoiceState.phase),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Semantics(
+                  label: 'Sunucu ses düzeyi',
+                  value:
+                      '${(controller.selectedHostVoiceVolume * 100).round()}%',
+                  child: Slider(
+                    key: const Key('hostVoiceVolume'),
+                    value: controller.selectedHostVoiceVolume,
+                    onChanged: active
+                        ? (value) => controller.setHostVoiceVolume(value)
+                        : null,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (controller.voiceError != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                controller.voiceError!,
+                key: const Key('voiceError'),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _VoiceChip extends StatelessWidget {
+  const _VoiceChip({required this.label, required this.active});
+  final String label;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+    decoration: BoxDecoration(
+      color: (active ? const Color(0xff34d399) : const Color(0xff64748b))
+          .withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(999),
+      border: Border.all(
+        color: (active ? const Color(0xff34d399) : const Color(0xff64748b))
+            .withValues(alpha: 0.35),
+      ),
+    ),
+    child: Text(
+      label,
+      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+    ),
+  );
+}
+
+String _voiceLabel(VoicePhase phase) => switch (phase) {
+  VoicePhase.off => 'Kapalı',
+  VoicePhase.requesting => 'İzin bekleniyor',
+  VoicePhase.live => 'Açık',
+  VoicePhase.muted => 'Sessiz',
+  VoicePhase.denied => 'İzin reddedildi',
+  VoicePhase.unavailable => 'Kullanılamıyor',
+};
 
 class _ChatPanel extends StatelessWidget {
   const _ChatPanel({required this.controller, required this.textController});
