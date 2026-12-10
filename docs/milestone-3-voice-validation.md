@@ -85,6 +85,7 @@ Bu tablo Task 10 sonundaki statik/otomatik doğrulamayı kaydeder; direct ICE ve
 | `npm test` | PASS | 18 test dosyası, 262 test |
 | `npm run typecheck` | PASS | 4 workspace |
 | `npm run build` | PASS | 4 workspace |
+| Android release APK | PASS | `android-arm64`, 49.0 MB |
 | Android `flutter test` | PASS | 145 test; proxy env yalnız local runner sürecinden çıkarıldı |
 | Android `flutter analyze --no-pub` | PASS | 0 issue |
 | Dart format check | PASS | 25 dosya, 0 değişiklik |
@@ -101,7 +102,7 @@ Her direct ve TURN run için ayrı doldurun.
 |---|---|---|
 | Durum | BLOCKED | BLOCKED |
 | Tarih/saat (TZ ile) | — | — |
-| Git SHA | `f505279` | `f505279` |
+| Git SHA | `6b30acd` | `6b30acd` |
 | Kanıt dizini | `_progress/milestone-3-voice/direct/` | `_progress/milestone-3-voice/turn/` |
 | Backend URL (credential/query/fragment yok) | — | — |
 | Chrome sürümü | — | — |
@@ -176,9 +177,9 @@ Bu checklist'in tamamlanması tek başına acceptance değildir; V01–V18 satı
 
 ## Task 9 ortam değerlendirmesi — 2026-12-10
 
-- `adb devices -l` Android hedefi göstermedi; `flutter devices` yalnız macOS ve Chrome hedeflerini gösterdi.
-- Android SDK emulator aracı kurulu olsa da hiçbir AVD/system image yoktu. API 35 ARM system image fetch denemesi remote manifest/package erişimi başarısız olduğu için tamamlanamadı; yeni lisans otomatik kabul edilmedi.
-- Repository `.env`/`.env.local` dosyası ve çalışan TURN listener bulunmadı. Relay-only policy sağlayan mevcut script/CLI veya laboratuvar ağ kuralı da yoktu; bu nedenle forced TURN pair doğrulanamaz.
+- Son yeniden kontrolde SDK `platform-tools/adb devices -l` Android hedefi göstermedi; `flutter devices` yalnız macOS ve Chrome hedeflerini gösterdi.
+- Android SDK emulator aracı kurulu olsa da hiçbir Android AVD yoktu; API 35 ARM image dizini boş kaldı. `sdkmanager` uzak package manifestlerini tekrar alamadığı için image fetch tamamlanamadı; yeni lisans otomatik kabul edilmedi.
+- TURN environment adı, repository `.env`/`.env.local` dosyası veya çalışan TURN listener bulunmadı. Relay-only policy sağlayan mevcut script/CLI veya laboratuvar ağ kuralı da yoktu; bu nedenle forced TURN pair doğrulanamaz.
 - Chrome, build edilmiş extension ve yerel backend başlatılabildi; ancak Android peer olmadan çift yönlü medya, izin, mute/volume ve cleanup matrisi çalıştırılamadı. Geçici backend/browser süreçleri değerlendirme sonunda kapatıldı.
 - Sonuç **BLOCKED**; satırlar çalıştırılmış veya PASS sayılmamıştır. Fiziksel Android cihaz/AVD ve forced TURN laboratuvarı hazır olduğunda bu belge üzerinden yeniden çalıştırılmalıdır.
 
