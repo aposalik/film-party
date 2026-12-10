@@ -15,6 +15,13 @@ interface RemoteGraph {
   gain: GainNode;
 }
 
+interface RemoteAttachment {
+  generation: number;
+  track: MediaStreamTrack;
+  ended: () => void;
+  graph: RemoteGraph | null;
+}
+
 const VOICE_OFF: VoiceState = { enabled: false, muted: false };
 const MICROPHONE_UNAVAILABLE = 'Microphone became unavailable';
 const MICROPHONE_DENIED = 'Microphone permission denied';
@@ -25,8 +32,12 @@ export class VoiceSession {
   private localTrack: MediaStreamTrack | null = null;
   private localTrackEnded: (() => void) | null = null;
   private remoteGraph: RemoteGraph | null = null;
+  private remoteAttachment: RemoteAttachment | null = null;
   private remoteEnabled = false;
   private remoteMuted = false;
+  private remoteSignaledEnabled = false;
+  private remoteSignaledMuted = false;
+  private remoteGeneration = 0;
   private remoteVolume = 1;
   private disposed = false;
   private readonly stoppedTracks = new WeakSet<MediaStreamTrack>();
@@ -37,6 +48,7 @@ export class VoiceSession {
   private cancellationClearPromise: Promise<void> | null = null;
   private disposePromise: Promise<void> | null = null;
   private readonly remoteClosePromises = new Set<Promise<void>>();
+  private readonly closedRemoteGraphs = new WeakSet<RemoteGraph>();
   private senderQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly dependencies: VoiceSessionDependencies) {}
@@ -45,23 +57,58 @@ export class VoiceSession {
     return this.phase;
   }
 
-  attachRemoteTrack(_track: MediaStreamTrack, stream: MediaStream): void {
+  async attachRemoteTrack(track: MediaStreamTrack, stream: MediaStream): Promise<void> {
     if (this.disposed) return;
-    this.clearRemoteGraph();
 
-    const context = this.dependencies.createAudioContext();
-    const source = context.createMediaStreamSource(stream);
-    const gain = context.createGain();
-    source.connect(gain);
-    gain.connect(context.destination);
-    this.remoteGraph = { context, source, gain };
-    this.updateEffectiveRemoteGain();
+    const generation = ++this.remoteGeneration;
+    this.clearRemoteAttachment();
+    this.syncRemoteState();
+    this.publishStatus();
+
+    const ended = () => this.handleRemoteTrackEnded(track, generation);
+    const attachment: RemoteAttachment = { generation, track, ended, graph: null };
+    this.remoteAttachment = attachment;
+    track.addEventListener('ended', ended);
+
+    let graph: RemoteGraph | null = null;
+    try {
+      const context = this.dependencies.createAudioContext();
+      const source = context.createMediaStreamSource(stream);
+      const gain = context.createGain();
+      graph = { context, source, gain };
+      attachment.graph = graph;
+      source.connect(gain);
+      gain.connect(context.destination);
+
+      if (context.state === 'suspended') await context.resume();
+      if (!this.isCurrentRemoteAttachment(attachment)) {
+        this.closeRemoteGraph(graph);
+        return;
+      }
+
+      this.remoteGraph = graph;
+      this.syncRemoteState();
+      this.updateEffectiveRemoteGain();
+      this.publishStatus();
+    } catch (error) {
+      if (this.isCurrentRemoteAttachment(attachment)) {
+        this.clearRemoteAttachment();
+        this.remoteSignaledEnabled = false;
+        this.remoteSignaledMuted = false;
+        this.syncRemoteState();
+        this.publishStatus();
+      } else if (graph) {
+        this.closeRemoteGraph(graph);
+      }
+      throw error;
+    }
   }
 
   applyRemoteState(state: VoiceState): void {
     if (this.disposed) return;
-    this.remoteEnabled = state.enabled;
-    this.remoteMuted = state.enabled && state.muted;
+    this.remoteSignaledEnabled = state.enabled;
+    this.remoteSignaledMuted = state.enabled && state.muted;
+    this.syncRemoteState();
     this.updateEffectiveRemoteGain();
     this.publishStatus();
   }
@@ -129,12 +176,23 @@ export class VoiceSession {
 
     this.disposed = true;
     ++this.generation;
+    ++this.remoteGeneration;
+    const remoteGraph = this.detachRemoteAttachment();
+    this.remoteSignaledEnabled = false;
+    this.remoteSignaledMuted = false;
+    this.syncRemoteState();
     const stream = this.detachLocalStream();
     const pendingEnables = [...this.activeEnableOperations];
     const pendingTrackEnds = [...this.activeTrackEndOperations];
     this.phase = 'off';
     const senderClear = this.beginSenderClear();
-    this.disposePromise = this.finishDispose(stream, pendingEnables, pendingTrackEnds, senderClear);
+    this.disposePromise = this.finishDispose(
+      stream,
+      remoteGraph,
+      pendingEnables,
+      pendingTrackEnds,
+      senderClear,
+    );
     return this.disposePromise;
   }
 
@@ -298,6 +356,7 @@ export class VoiceSession {
 
   private async finishDispose(
     stream: MediaStream | null,
+    remoteGraph: RemoteGraph | null,
     pendingEnables: Promise<void>[],
     pendingTrackEnds: Promise<void>[],
     senderClear: Promise<void>,
@@ -306,16 +365,56 @@ export class VoiceSession {
     await Promise.all(pendingEnables);
     await Promise.all(pendingTrackEnds);
     this.stopStream(stream);
-    this.clearRemoteGraph();
+    if (remoteGraph) this.closeRemoteGraph(remoteGraph);
     await Promise.all(this.remoteClosePromises);
     this.publishLocalState(VOICE_OFF);
     this.publishStatus();
   }
 
-  private clearRemoteGraph(): void {
-    const graph = this.remoteGraph;
+  private handleRemoteTrackEnded(track: MediaStreamTrack, generation: number): void {
+    const attachment = this.remoteAttachment;
+    if (
+      this.disposed ||
+      !attachment ||
+      attachment.track !== track ||
+      attachment.generation !== generation
+    ) {
+      return;
+    }
+
+    ++this.remoteGeneration;
+    this.clearRemoteAttachment();
+    this.remoteSignaledEnabled = false;
+    this.remoteSignaledMuted = false;
+    this.syncRemoteState();
+    this.publishStatus();
+  }
+
+  private isCurrentRemoteAttachment(attachment: RemoteAttachment): boolean {
+    return (
+      !this.disposed &&
+      this.remoteAttachment === attachment &&
+      this.remoteGeneration === attachment.generation
+    );
+  }
+
+  private clearRemoteAttachment(): void {
+    const graph = this.detachRemoteAttachment();
+    if (graph) this.closeRemoteGraph(graph);
+  }
+
+  private detachRemoteAttachment(): RemoteGraph | null {
+    const attachment = this.remoteAttachment;
+    this.remoteAttachment = null;
     this.remoteGraph = null;
-    if (!graph) return;
+    if (!attachment) return null;
+    attachment.track.removeEventListener('ended', attachment.ended);
+    return attachment.graph;
+  }
+
+  private closeRemoteGraph(graph: RemoteGraph): void {
+    if (this.closedRemoteGraphs.has(graph)) return;
+    this.closedRemoteGraphs.add(graph);
     try {
       graph.source.disconnect();
     } catch {
@@ -331,6 +430,11 @@ export class VoiceSession {
       .catch(() => undefined);
     this.remoteClosePromises.add(closePromise);
     void closePromise.then(() => this.remoteClosePromises.delete(closePromise));
+  }
+
+  private syncRemoteState(): void {
+    this.remoteEnabled = this.remoteGraph !== null && this.remoteSignaledEnabled;
+    this.remoteMuted = this.remoteEnabled && this.remoteSignaledMuted;
   }
 
   private updateEffectiveRemoteGain(): void {

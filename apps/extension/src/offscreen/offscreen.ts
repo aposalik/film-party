@@ -22,7 +22,7 @@ import type {
 import {
   OrderedCurrentWork,
   clearRetryTimer,
-  recoverCurrentNegotiationFailure,
+  applyRemoteAnswerWithRecovery,
   resetVoiceAfterPeerReplacement,
   schedulePeerRetry,
   settleWithin,
@@ -249,18 +249,23 @@ function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources
       eventStream?.getTracks().length === 1 && eventStream.getTracks()[0] === event.track
         ? eventStream
         : new MediaStream([event.track]);
-    voiceSession.attachRemoteTrack(event.track, stream);
+    void voiceSession.attachRemoteTrack(event.track, stream).catch(() => undefined);
   });
 
   return { pc, voiceSession, hostVoiceTransceiver, viewerVoiceTransceiver };
 }
 
-function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void> {
+function replacePeer(
+  session: Session,
+  iceServers: RTCIceServer[],
+  preserveNegotiationRetries = false,
+): Promise<void> {
   if (session.peerReplacement) return session.peerReplacement;
 
   clearRetryTimer(session, (handle) => window.clearTimeout(handle));
   const oldPeer = session.pc;
   const oldVoiceSession = session.voiceSession;
+  const negotiationRetries = session.negotiationRetries;
   const replacement = (async () => {
     const voiceCleanup = oldVoiceSession.dispose();
     oldPeer.close();
@@ -269,7 +274,7 @@ function replacePeer(session: Session, iceServers: RTCIceServer[]): Promise<void
 
     session.remoteIce = [];
     session.negotiating = false;
-    session.negotiationRetries = 0;
+    session.negotiationRetries = preserveNegotiationRetries ? negotiationRetries : 0;
     Object.assign(session, createPeer(session, iceServers));
     resetVoiceAfterPeerReplacement(session, (status) =>
       notifyVoiceStatus(session.sessionNonce, status),
@@ -451,18 +456,29 @@ async function handleServerMessage(
       return;
     }
     case 'signal.answer':
-      try {
-        await applyRemoteAnswer(session, peer, message.payload, isCurrent);
-      } catch {
-        recoverCurrentNegotiationFailure(isCurrent, {
+      await applyRemoteAnswerWithRecovery(
+        () => applyRemoteAnswer(session, peer, message.payload, isCurrent),
+        isCurrent,
+        {
           clearNegotiating: () => {
+            clearRetryTimer(session, (handle) => window.clearTimeout(handle));
             session.negotiating = false;
           },
           notifyFailure: () =>
             notifyStatus(session.sessionNonce, 'error', 'Unable to apply WebRTC answer'),
+          replacePeer: async () => {
+            await replacePeer(session, iceServers, true);
+            return (
+              activeSession === session &&
+              !session.stopped &&
+              session.pc !== peer.pc &&
+              session.authenticated &&
+              session.viewerConnected
+            );
+          },
           scheduleRetry: () => scheduleNegotiationRetry(session),
-        });
-      }
+        },
+      );
       return;
     case 'signal.ice':
       await applyRemoteIce(session, peer, message.payload, isCurrent);

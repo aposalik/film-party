@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   OrderedCurrentWork,
   clearRetryTimer,
-  recoverCurrentNegotiationFailure,
+  applyRemoteAnswerWithRecovery,
   resetVoiceAfterPeerReplacement,
   schedulePeerRetry,
   shutdownSessionResources,
@@ -204,26 +204,74 @@ describe('offscreen lifecycle coordination', () => {
     await flush();
   });
 
-  it('recovers negotiation only when the failed peer is still current', () => {
+  it('replaces a current peer before retrying its rejected answer', async () => {
+    const events: string[] = [];
+    const failedPeer = { id: 'failed' };
+    const replacementPeer = { id: 'replacement' };
+    let currentPeer = failedPeer;
+    const failedPeerIce = [{ candidate: 'failed-peer-candidate' }];
+    let remoteIce = failedPeerIce;
+    const clearNegotiating = vi.fn();
+    const scheduleRetry = vi.fn();
+    const notifyFailure = vi.fn();
+    const setRemoteDescription = vi.fn(async () => {
+      throw new Error('rejected answer');
+    });
+
+    await expect(applyRemoteAnswerWithRecovery(
+      setRemoteDescription,
+      () => currentPeer === failedPeer,
+      {
+        clearNegotiating: () => {
+          events.push('negotiation:clear');
+          clearNegotiating();
+        },
+        replacePeer: async () => {
+          events.push('failed-peer:close');
+          currentPeer = replacementPeer;
+          remoteIce = [];
+          return true;
+        },
+        scheduleRetry: () => {
+          events.push('replacement-peer:offer');
+          scheduleRetry();
+        },
+        notifyFailure,
+      },
+    )).resolves.toBe(true);
+
+    expect(setRemoteDescription).toHaveBeenCalledOnce();
+    expect(events).toEqual([
+      'negotiation:clear',
+      'failed-peer:close',
+      'replacement-peer:offer',
+    ]);
+    expect(remoteIce).not.toBe(failedPeerIce);
+    expect(remoteIce).toEqual([]);
+    expect(clearNegotiating).toHaveBeenCalledOnce();
+    expect(scheduleRetry).toHaveBeenCalledOnce();
+    expect(notifyFailure).toHaveBeenCalledOnce();
+  });
+
+  it('does not let a stale answer failure replace the current peer', async () => {
+    const answer = deferred<void>();
+    let isCurrent = true;
+    const replacePeer = vi.fn(async () => true);
     const clearNegotiating = vi.fn();
     const scheduleRetry = vi.fn();
     const notifyFailure = vi.fn();
 
-    expect(recoverCurrentNegotiationFailure(
-      () => true,
-      { clearNegotiating, scheduleRetry, notifyFailure },
-    )).toBe(true);
-    expect(clearNegotiating).toHaveBeenCalledOnce();
-    expect(scheduleRetry).toHaveBeenCalledOnce();
-    expect(notifyFailure).toHaveBeenCalledOnce();
+    const recovery = applyRemoteAnswerWithRecovery(
+      () => answer.promise,
+      () => isCurrent,
+      { clearNegotiating, replacePeer, scheduleRetry, notifyFailure },
+    );
+    await flush();
+    isCurrent = false;
+    answer.reject(new Error('stale rejected answer'));
 
-    clearNegotiating.mockClear();
-    scheduleRetry.mockClear();
-    notifyFailure.mockClear();
-    expect(recoverCurrentNegotiationFailure(
-      () => false,
-      { clearNegotiating, scheduleRetry, notifyFailure },
-    )).toBe(false);
+    await expect(recovery).resolves.toBe(false);
+    expect(replacePeer).not.toHaveBeenCalled();
     expect(clearNegotiating).not.toHaveBeenCalled();
     expect(scheduleRetry).not.toHaveBeenCalled();
     expect(notifyFailure).not.toHaveBeenCalled();

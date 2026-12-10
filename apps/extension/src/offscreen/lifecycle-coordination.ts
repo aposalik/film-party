@@ -124,19 +124,27 @@ export async function shutdownSessionResources(
   ]);
 }
 
-export function recoverCurrentNegotiationFailure(
+export async function applyRemoteAnswerWithRecovery(
+  applyAnswer: () => Promise<void>,
   isCurrent: () => boolean,
   recovery: {
     clearNegotiating(): void;
+    replacePeer(): Promise<boolean>;
     scheduleRetry(): void;
     notifyFailure(): void;
   },
-): boolean {
-  if (!isCurrent()) return false;
-  recovery.clearNegotiating();
-  recovery.notifyFailure();
-  recovery.scheduleRetry();
-  return true;
+): Promise<boolean> {
+  try {
+    await applyAnswer();
+    return true;
+  } catch {
+    if (!isCurrent()) return false;
+    recovery.clearNegotiating();
+    recovery.notifyFailure();
+    const replaced = await recovery.replacePeer();
+    if (replaced) recovery.scheduleRetry();
+    return replaced;
+  }
 }
 
 export function resetVoiceAfterPeerReplacement(

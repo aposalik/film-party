@@ -41,7 +41,11 @@ class FakeStream {
   }
 }
 
-function audioContextFake(close: () => Promise<void> = async () => undefined) {
+function audioContextFake(options?: {
+  close?: () => Promise<void>;
+  resume?: () => Promise<void>;
+  state?: AudioContextState;
+}) {
   const source = { connect: vi.fn(), disconnect: vi.fn() };
   const gain = {
     gain: { value: 1 },
@@ -50,9 +54,11 @@ function audioContextFake(close: () => Promise<void> = async () => undefined) {
   };
   const context = {
     destination: {},
+    state: options?.state ?? 'running',
     createMediaStreamSource: vi.fn(() => source),
     createGain: vi.fn(() => gain),
-    close: vi.fn(close),
+    resume: vi.fn(options?.resume ?? (async () => undefined)),
+    close: vi.fn(options?.close ?? (async () => undefined)),
   };
   return { context, source, gain };
 }
@@ -71,6 +77,7 @@ function setup(options?: {
   getUserMedia?: VoiceSessionDependencies['getUserMedia'];
   replaceTrack?: (track: MediaStreamTrack | null) => Promise<void>;
   closeContext?: () => Promise<void>;
+  createAudioContext?: () => ReturnType<typeof audioContextFake>;
 }) {
   const microphone = new FakeTrack('audio');
   const stream = new FakeStream([microphone]);
@@ -85,7 +92,9 @@ function setup(options?: {
     hostSender: { replaceTrack } as unknown as RTCRtpSender,
     getUserMedia,
     createAudioContext: () => {
-      const fake = audioContextFake(options?.closeContext);
+      const fake =
+        options?.createAudioContext?.() ??
+        audioContextFake(options?.closeContext ? { close: options.closeContext } : undefined);
       contexts.push(fake);
       return fake.context as unknown as AudioContext;
     },
@@ -319,13 +328,19 @@ describe('VoiceSession', () => {
     const firstStream = new FakeStream([remoteTrack]);
     const secondStream = new FakeStream([remoteTrack]);
 
-    voice.attachRemoteTrack(remoteTrack as unknown as MediaStreamTrack, firstStream as unknown as MediaStream);
+    await voice.attachRemoteTrack(
+      remoteTrack as unknown as MediaStreamTrack,
+      firstStream as unknown as MediaStream,
+    );
     const first = contexts[0]!;
     expect(first.context.createMediaStreamSource).toHaveBeenCalledWith(firstStream);
     expect(first.source.connect).toHaveBeenCalledWith(first.gain);
     expect(first.gain.connect).toHaveBeenCalledWith(first.context.destination);
 
-    voice.attachRemoteTrack(remoteTrack as unknown as MediaStreamTrack, secondStream as unknown as MediaStream);
+    await voice.attachRemoteTrack(
+      remoteTrack as unknown as MediaStreamTrack,
+      secondStream as unknown as MediaStream,
+    );
     await flush();
 
     expect(first.source.disconnect).toHaveBeenCalledOnce();
@@ -334,10 +349,13 @@ describe('VoiceSession', () => {
     expect(contexts).toHaveLength(2);
   });
 
-  it('applies remote state while muted forces gain zero without losing chosen volume', () => {
+  it('applies remote state while muted forces gain zero without losing chosen volume', async () => {
     const { voice, contexts, statuses } = setup();
     const track = new FakeTrack('audio');
-    voice.attachRemoteTrack(track as unknown as MediaStreamTrack, new FakeStream([track]) as unknown as MediaStream);
+    await voice.attachRemoteTrack(
+      track as unknown as MediaStreamTrack,
+      new FakeStream([track]) as unknown as MediaStream,
+    );
     voice.setRemoteVolume(0.35);
 
     voice.applyRemoteState({ enabled: true, muted: true });
@@ -350,6 +368,183 @@ describe('VoiceSession', () => {
 
     voice.applyRemoteState({ enabled: false, muted: false });
     expect(contexts[0]!.gain.gain.value).toBe(0);
+  });
+
+  it('clears remote controls and graph when the current remote track ends', async () => {
+    const { voice, contexts, statuses } = setup();
+    const remote = new FakeTrack('audio');
+    await voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+    voice.applyRemoteState({ enabled: true, muted: true });
+
+    remote.end();
+    await flush();
+
+    expect(contexts[0]!.source.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.gain.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
+  });
+
+  it('ignores an old remote track ending after replacement', async () => {
+    const { voice, contexts, statuses } = setup();
+    const oldTrack = new FakeTrack('audio');
+    const currentTrack = new FakeTrack('audio');
+    await voice.attachRemoteTrack(
+      oldTrack as unknown as MediaStreamTrack,
+      new FakeStream([oldTrack]) as unknown as MediaStream,
+    );
+    voice.applyRemoteState({ enabled: true, muted: false });
+    await voice.attachRemoteTrack(
+      currentTrack as unknown as MediaStreamTrack,
+      new FakeStream([currentTrack]) as unknown as MediaStream,
+    );
+    const statusCount = statuses.length;
+
+    oldTrack.end();
+    await flush();
+
+    expect(contexts[1]!.context.close).not.toHaveBeenCalled();
+    expect(statuses).toHaveLength(statusCount);
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: true, remoteMuted: false });
+  });
+
+  it('removes the remote ended listener during dispose', async () => {
+    const { voice, statuses } = setup();
+    const remote = new FakeTrack('audio');
+    await voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+    voice.applyRemoteState({ enabled: true, muted: false });
+    await voice.dispose();
+    const statusCount = statuses.length;
+
+    remote.end();
+    await flush();
+
+    expect(statuses).toHaveLength(statusCount);
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
+  });
+
+  it('resumes a suspended remote context before publishing live controls', async () => {
+    const resume = deferred<void>();
+    const { voice, contexts, statuses } = setup({
+      createAudioContext: () =>
+        audioContextFake({ state: 'suspended', resume: () => resume.promise }),
+    });
+    const remote = new FakeTrack('audio');
+    voice.applyRemoteState({ enabled: true, muted: false });
+
+    const attaching = voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+    await flush();
+    expect(contexts[0]!.context.resume).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
+
+    resume.resolve();
+    await attaching;
+
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: true, remoteMuted: false });
+  });
+
+  it('clears a failed suspended context without publishing false live controls', async () => {
+    const { voice, contexts, statuses } = setup({
+      createAudioContext: () =>
+        audioContextFake({
+          state: 'suspended',
+          resume: async () => {
+            throw new Error('private audio device failure');
+          },
+        }),
+    });
+    const remote = new FakeTrack('audio');
+    voice.applyRemoteState({ enabled: true, muted: true });
+
+    await expect(
+      voice.attachRemoteTrack(
+        remote as unknown as MediaStreamTrack,
+        new FakeStream([remote]) as unknown as MediaStream,
+      ),
+    ).rejects.toThrow('private audio device failure');
+    await flush();
+
+    expect(contexts[0]!.source.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.gain.disconnect).toHaveBeenCalledOnce();
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
+    expect(JSON.stringify(statuses)).not.toContain('private');
+  });
+
+  it('does not let a stale resume completion replace the current remote graph', async () => {
+    const firstResume = deferred<void>();
+    let contextIndex = 0;
+    const { voice, contexts, statuses } = setup({
+      createAudioContext: () => {
+        contextIndex += 1;
+        return contextIndex === 1
+          ? audioContextFake({ state: 'suspended', resume: () => firstResume.promise })
+          : audioContextFake({ state: 'running' });
+      },
+    });
+    const oldTrack = new FakeTrack('audio');
+    const currentTrack = new FakeTrack('audio');
+    voice.applyRemoteState({ enabled: true, muted: false });
+
+    const staleAttach = voice.attachRemoteTrack(
+      oldTrack as unknown as MediaStreamTrack,
+      new FakeStream([oldTrack]) as unknown as MediaStream,
+    );
+    await flush();
+    await voice.attachRemoteTrack(
+      currentTrack as unknown as MediaStreamTrack,
+      new FakeStream([currentTrack]) as unknown as MediaStream,
+    );
+    firstResume.resolve();
+    await staleAttach;
+
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+    expect(contexts[1]!.context.close).not.toHaveBeenCalled();
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: true, remoteMuted: false });
+  });
+
+  it('closes a suspended context when disposed during resume', async () => {
+    const resume = deferred<void>();
+    const { voice, contexts, statuses } = setup({
+      createAudioContext: () =>
+        audioContextFake({ state: 'suspended', resume: () => resume.promise }),
+    });
+    const remote = new FakeTrack('audio');
+    voice.applyRemoteState({ enabled: true, muted: false });
+    const attaching = voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+    await flush();
+
+    await voice.dispose();
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
+
+    resume.resolve();
+    await attaching;
+    expect(contexts[0]!.context.close).toHaveBeenCalledOnce();
+  });
+
+  it('does not resume an already running remote context', async () => {
+    const { voice, contexts } = setup();
+    const remote = new FakeTrack('audio');
+
+    await voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+
+    expect(contexts[0]!.context.resume).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -371,7 +566,10 @@ describe('VoiceSession', () => {
     const { voice, microphone, replaceTrack, contexts, states, statuses } = setup();
     await voice.enableHostMicrophone();
     const remote = new FakeTrack('audio');
-    voice.attachRemoteTrack(remote as unknown as MediaStreamTrack, new FakeStream([remote]) as unknown as MediaStream);
+    await voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
 
     await voice.dispose();
     await voice.dispose();
@@ -531,7 +729,7 @@ describe('VoiceSession', () => {
     });
     await voice.enableHostMicrophone();
     const remote = new FakeTrack('audio');
-    voice.attachRemoteTrack(
+    await voice.attachRemoteTrack(
       remote as unknown as MediaStreamTrack,
       new FakeStream([remote]) as unknown as MediaStream,
     );
@@ -566,7 +764,7 @@ describe('VoiceSession', () => {
     const statusCount = statuses.length;
     voice.setRemoteVolume(0.2);
     voice.applyRemoteState({ enabled: true, muted: false });
-    voice.attachRemoteTrack(
+    await voice.attachRemoteTrack(
       remote as unknown as MediaStreamTrack,
       new FakeStream([remote]) as unknown as MediaStream,
     );
