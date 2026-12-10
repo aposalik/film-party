@@ -51,6 +51,257 @@ void main() {
     },
   );
 
+  test('reset cancels a delayed provisional peer factory', () async {
+    await viewer.dispose();
+    final factory = Completer<RTCPeerConnection>();
+    final stalePeer = _FakePeer();
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) => factory.future,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final initializing = viewer.initialize(const []);
+    await _flushMicrotasks();
+    final resetting = viewer.resetSession();
+    factory.complete(stalePeer);
+    await Future.wait([initializing, resetting]);
+
+    expect(stalePeer.closed, isTrue);
+    expect(stalePeer.disposed, isTrue);
+    expect(viewer.viewerVoiceSender, isNull);
+    expect(viewer.hostVoiceTransceiver, isNull);
+  });
+
+  test('reset reports delayed factory cleanup failures', () async {
+    await viewer.dispose();
+    final factory = Completer<RTCPeerConnection>();
+    final stalePeer = _FakePeer()
+      ..failClose = true
+      ..failDispose = true;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) => factory.future,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final initializing = viewer.initialize(const []);
+    final initializeExpectation = expectLater(initializing, throwsStateError);
+    await _flushMicrotasks();
+    final resetting = viewer.resetSession();
+    final resetExpectation = expectLater(resetting, throwsStateError);
+    factory.complete(stalePeer);
+    await Future.wait([initializeExpectation, resetExpectation]);
+
+    expect(stalePeer.closeCount, 1);
+    expect(stalePeer.disposeCount, 1);
+    expect(viewer.viewerVoiceSender, isNull);
+  });
+
+  test('dispose cancels a delayed provisional peer factory', () async {
+    await viewer.dispose();
+    final factory = Completer<RTCPeerConnection>();
+    final stalePeer = _FakePeer();
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) => factory.future,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final initializing = viewer.initialize(const []);
+    await _flushMicrotasks();
+    final disposing = viewer.dispose();
+    factory.complete(stalePeer);
+    await Future.wait([initializing, disposing]);
+
+    expect(stalePeer.closed, isTrue);
+    expect(stalePeer.disposed, isTrue);
+    expect(viewer.viewerVoiceSender, isNull);
+  });
+
+  test('a later initialize supersedes a delayed initialize', () async {
+    await viewer.dispose();
+    final firstFactory = Completer<RTCPeerConnection>();
+    final secondFactory = Completer<RTCPeerConnection>();
+    final firstPeer = _FakePeer();
+    final secondPeer = _FakePeer();
+    var factoryCalls = 0;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) {
+        factoryCalls += 1;
+        return factoryCalls == 1 ? firstFactory.future : secondFactory.future;
+      },
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final firstInitialize = viewer.initialize(const []);
+    await _flushMicrotasks();
+    final secondInitialize = viewer.initialize(const []);
+    firstFactory.complete(firstPeer);
+    await _flushMicrotasks();
+    expect(factoryCalls, 2);
+    secondFactory.complete(secondPeer);
+    await Future.wait([firstInitialize, secondInitialize]);
+
+    expect(firstPeer.closed, isTrue);
+    expect(firstPeer.disposed, isTrue);
+    expect(
+      viewer.viewerVoiceSender,
+      same(secondPeer.addedTransceivers[3].sender),
+    );
+  });
+
+  test('reset cancels initialize waiting on a transceiver', () async {
+    await viewer.dispose();
+    final provisionalPeer = _FakePeer();
+    final firstAdd = Completer<void>();
+    provisionalPeer.addGates[1] = firstAdd;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => provisionalPeer,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final initializing = viewer.initialize(const []);
+    await _flushMicrotasks();
+    final resetting = viewer.resetSession();
+    firstAdd.complete();
+    await Future.wait([initializing, resetting]);
+
+    expect(provisionalPeer.closed, isTrue);
+    expect(provisionalPeer.disposed, isTrue);
+    expect(viewer.movieVideoTransceiver, isNull);
+  });
+
+  test('reset reports delayed transceiver cleanup failures', () async {
+    await viewer.dispose();
+    final provisionalPeer = _FakePeer()
+      ..failClose = true
+      ..failDispose = true;
+    final firstAdd = Completer<void>();
+    provisionalPeer.addGates[1] = firstAdd;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => provisionalPeer,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    final initializing = viewer.initialize(const []);
+    final initializeExpectation = expectLater(initializing, throwsStateError);
+    await _flushMicrotasks();
+    final resetting = viewer.resetSession();
+    final resetExpectation = expectLater(resetting, throwsStateError);
+    firstAdd.complete();
+    await Future.wait([initializeExpectation, resetExpectation]);
+
+    expect(provisionalPeer.closeCount, 1);
+    expect(provisionalPeer.disposeCount, 1);
+    expect(viewer.movieVideoTransceiver, isNull);
+  });
+
+  test('partial transceiver failure cleans the provisional peer', () async {
+    await viewer.dispose();
+    final provisionalPeer = _FakePeer()..failAddAt = 3;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => provisionalPeer,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+
+    await expectLater(viewer.initialize(const []), throwsStateError);
+
+    expect(provisionalPeer.closed, isTrue);
+    expect(provisionalPeer.disposed, isTrue);
+    expect(viewer.movieVideoTransceiver, isNull);
+    expect(viewer.viewerVoiceSender, isNull);
+  });
+
+  test('close failure still disposes peer and clears ownership', () async {
+    await viewer.dispose();
+    final failingPeer = _FakePeer()..failClose = true;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => failingPeer,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+    await viewer.initialize(const []);
+    renderer.failSetStream = true;
+
+    await expectLater(viewer.resetSession(), throwsStateError);
+
+    expect(failingPeer.closeCount, 1);
+    expect(failingPeer.disposeCount, 1);
+    expect(viewer.viewerVoiceSender, isNull);
+    expect(viewer.hostVoiceTrack, isNull);
+    expect(failingPeer.onIceCandidate, isNull);
+    expect(failingPeer.onTrack, isNull);
+    expect(failingPeer.onConnectionState, isNull);
+    expect(failingPeer.onIceConnectionState, isNull);
+    renderer.failSetStream = false;
+  });
+
+  test('renderer dispose failure happens after peer cleanup', () async {
+    final secondaryPeer = _FakePeer();
+    final secondaryRenderer = _FakeRenderer()..failDispose = true;
+    final secondaryViewer = WebRtcViewer(
+      peerFactory: (_, _) async => secondaryPeer,
+      rendererBinding: secondaryRenderer,
+      setTrackVolume: volume.call,
+    );
+    await secondaryViewer.initialize(const []);
+
+    await expectLater(secondaryViewer.dispose(), throwsStateError);
+
+    expect(secondaryPeer.closed, isTrue);
+    expect(secondaryPeer.disposed, isTrue);
+    expect(secondaryRenderer.disposed, isTrue);
+    expect(secondaryViewer.viewerVoiceSender, isNull);
+  });
+
+  test('saved peer callbacks publish nothing after dispose', () async {
+    await viewer.initialize(const []);
+    final localIce = <Object>[];
+    final connections = <String>[];
+    final iceStates = <String>[];
+    viewer.onLocalIce = localIce.add;
+    final connectionSubscription = viewer.connectionStates.listen(
+      connections.add,
+    );
+    final iceSubscription = viewer.iceStates.listen(iceStates.add);
+    final iceCallback = peer.onIceCandidate;
+    final trackCallback = peer.onTrack;
+    final connectionCallback = peer.onConnectionState;
+    final iceStateCallback = peer.onIceConnectionState;
+    final hostTransceiver = peer.addedTransceivers[2];
+
+    await viewer.dispose();
+    iceCallback?.call(RTCIceCandidate('candidate', '0', 0));
+    connectionCallback?.call(
+      RTCPeerConnectionState.RTCPeerConnectionStateConnected,
+    );
+    iceStateCallback?.call(
+      RTCIceConnectionState.RTCIceConnectionStateConnected,
+    );
+    final trackResult = trackCallback?.call(
+      RTCTrackEvent(
+        track: _FakeTrack('audio'),
+        streams: const [],
+        transceiver: hostTransceiver,
+        receiver: hostTransceiver.receiver,
+      ),
+    );
+    if (trackResult is Future<void>) await trackResult;
+    await _flushMicrotasks();
+
+    expect(localIce, isEmpty);
+    expect(connections, isEmpty);
+    expect(iceStates, isEmpty);
+    expect(viewer.hostVoiceTrack, isNull);
+    await connectionSubscription.cancel();
+    await iceSubscription.cancel();
+  });
+
   test(
     'captures only on explicit enable using reserved viewer sender',
     () async {
@@ -61,6 +312,9 @@ void main() {
         peerFactory: (_, _) async => peer,
         rendererBinding: renderer,
         setTrackVolume: volume.call,
+        setMicrophoneMute: (muted, track) async {
+          track.enabled = !muted;
+        },
         getUserMedia: (constraints) async {
           captureCount += 1;
           return _FakeStream('microphone', tracks: [microphone]);
@@ -291,6 +545,66 @@ void main() {
     expect(viewer.hostVoiceState.phase, VoicePhase.off);
   });
 
+  test('superseded and old-track volume failures publish nothing', () async {
+    await viewer.dispose();
+    final deferredVolume = _DeferredVolumeRecorder();
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => peer,
+      rendererBinding: renderer,
+      setTrackVolume: deferredVolume.call,
+    );
+    await viewer.initialize(const []);
+    final oldVoice = _FakeTrack('audio');
+    final newVoice = _FakeTrack('audio');
+    final failures = <void>[];
+    final failureSubscription = viewer.stateFailures.listen(failures.add);
+
+    final arrival = peer.emitTrack(
+      track: oldVoice,
+      transceiver: peer.addedTransceivers[2],
+    );
+    await _flushMicrotasks();
+    deferredVolume.completeNext();
+    await arrival;
+
+    final live = viewer.applyHostVoiceState(
+      VoiceState.fromWire(enabled: true, muted: false),
+    );
+    await _flushMicrotasks();
+    final latestVolume = viewer.setHostVoiceVolume(0.4);
+    deferredVolume.failNext();
+    await _flushMicrotasks();
+    deferredVolume.completeNext();
+    await Future.wait([live, latestVolume]);
+    await _flushMicrotasks();
+
+    expect(failures, isEmpty);
+    expect(viewer.hostVoiceState.phase, VoicePhase.live);
+    expect(viewer.selectedHostVoiceVolume, 0.4);
+
+    final replacement = peer.emitTrack(
+      track: newVoice,
+      transceiver: peer.addedTransceivers[2],
+    );
+    await _flushMicrotasks();
+    deferredVolume.failNext();
+    await _flushMicrotasks();
+    deferredVolume.completeNext();
+    await replacement;
+    await _flushMicrotasks();
+
+    expect(failures, isEmpty);
+    expect(viewer.hostVoiceTrack, same(newVoice));
+    expect(viewer.hostVoiceState.phase, VoicePhase.live);
+    expect(deferredVolume.valuesForTrack(newVoice).last, 0.4);
+    await failureSubscription.cancel();
+
+    final disposing = viewer.dispose();
+    await _flushMicrotasks();
+    deferredVolume.completeNext();
+    await disposing;
+  });
+
   test(
     'reset waits for stale replacement silence without restoring new track',
     () async {
@@ -376,8 +690,14 @@ void main() {
 class _FakePeer extends RTCPeerConnection {
   final transceiverRequests = <(RTCRtpMediaType, TransceiverDirection)>[];
   final addedTransceivers = <_FakeTransceiver>[];
+  final addGates = <int, Completer<void>>{};
+  int? failAddAt;
+  bool failClose = false;
+  bool failDispose = false;
   bool closed = false;
   bool disposed = false;
+  int closeCount = 0;
+  int disposeCount = 0;
 
   @override
   Future<RTCRtpTransceiver> addTransceiver({
@@ -386,7 +706,10 @@ class _FakePeer extends RTCPeerConnection {
     RTCRtpTransceiverInit? init,
   }) async {
     transceiverRequests.add((kind!, init!.direction!));
-    final number = addedTransceivers.length + 1;
+    final number = transceiverRequests.length;
+    final gate = addGates[number];
+    if (gate != null) await gate.future;
+    if (failAddAt == number) throw StateError('raw add failure');
     final value = _FakeTransceiver(
       transceiverId: 'transceiver-$number',
       receiver: _FakeReceiver('receiver-$number'),
@@ -442,12 +765,16 @@ class _FakePeer extends RTCPeerConnection {
 
   @override
   Future<void> close() async {
+    closeCount += 1;
     closed = true;
+    if (failClose) throw StateError('raw close failure');
   }
 
   @override
   Future<void> dispose() async {
+    disposeCount += 1;
     disposed = true;
+    if (failDispose) throw StateError('raw dispose failure');
   }
 
   @override
@@ -488,6 +815,8 @@ class _FakeRenderer implements ViewerRendererBinding {
   MediaStream? stream;
   bool initialized = false;
   bool disposed = false;
+  bool failSetStream = false;
+  bool failDispose = false;
 
   @override
   Future<void> initialize() async {
@@ -497,11 +826,13 @@ class _FakeRenderer implements ViewerRendererBinding {
   @override
   void setStream(MediaStream? value) {
     stream = value;
+    if (failSetStream) throw StateError('raw renderer stream failure');
   }
 
   @override
   Future<void> dispose() async {
     disposed = true;
+    if (failDispose) throw StateError('raw renderer dispose failure');
   }
 }
 
@@ -531,6 +862,12 @@ class _DeferredVolumeRecorder {
 
   void completeNext() {
     _pending.firstWhere((value) => !value.isCompleted).complete();
+  }
+
+  void failNext() {
+    _pending
+        .firstWhere((value) => !value.isCompleted)
+        .completeError(StateError('raw volume failure'));
   }
 
   List<double> valuesForTrack(MediaStreamTrack track) => [

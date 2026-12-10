@@ -48,9 +48,14 @@ class WebRtcViewer {
       StreamController.broadcast();
   final StreamController<void> _stateFailures = StreamController.broadcast();
   late final LocalVoiceSession _localVoice;
+  final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
+  final SerialOperationQueue _lifecycleQueue = SerialOperationQueue();
+  final SerialOperationQueue _remoteVolumeQueue = SerialOperationQueue();
+  final Set<Future<void>> _hostTrackRoutes = {};
+  final List<Object> _deferredLifecycleErrors = [];
+  final List<RTCIceCandidate> _pendingRemoteIce = [];
   RTCPeerConnection? _peer;
   void Function(IcePayload ice)? onLocalIce;
-  final List<RTCIceCandidate> _pendingRemoteIce = [];
   bool _remoteDescriptionSet = false;
   bool _rendererInitialized = false;
   RTCRtpTransceiver? _movieVideoTransceiver;
@@ -59,12 +64,10 @@ class WebRtcViewer {
   RTCRtpTransceiver? _viewerVoiceTransceiver;
   RTCRtpSender? _viewerVoiceSender;
   MediaStreamTrack? _hostVoiceTrack;
-  final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
-  final SerialOperationQueue _remoteVolumeQueue = SerialOperationQueue();
-  final Set<Future<void>> _hostTrackRoutes = {};
   Future<void>? _resetPromise;
   Future<void>? _disposePromise;
   int _peerGeneration = 0;
+  int _hostVolumeRevision = 0;
   bool _resetting = false;
   bool _disposed = false;
 
@@ -86,42 +89,122 @@ class WebRtcViewer {
   double get selectedHostVoiceVolume => _hostVoiceSettings.selectedVolume;
   double get effectiveHostVoiceVolume => _hostVoiceSettings.effectiveVolume;
 
-  Future<void> initialize(List<IceServerConfig> turnServers) async {
-    if (_disposed) throw StateError('WebRTC viewer is disposed');
-    await resetSession();
-    final peerGeneration = ++_peerGeneration;
-    if (!_rendererInitialized) {
-      await _rendererBinding.initialize();
-      _rendererInitialized = true;
+  Future<void> initialize(List<IceServerConfig> turnServers) {
+    if (_disposed) {
+      return Future<void>.error(StateError('WebRTC viewer is disposed'));
     }
+    final generation = ++_peerGeneration;
+    ++_hostVolumeRevision;
+    _resetting = true;
+    return _lifecycleQueue.run(
+      () => _initializeLifecycle(generation, turnServers),
+    );
+  }
+
+  Future<void> _initializeLifecycle(
+    int generation,
+    List<IceServerConfig> turnServers,
+  ) async {
+    final teardownErrors = await _teardownOwnedPeer();
+    if (teardownErrors.isNotEmpty) {
+      _publishStateFailure();
+      if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
+      throw StateError('WebRTC cleanup failed');
+    }
+    if (!_isLifecycleGenerationCurrent(generation)) return;
+
+    if (!_rendererInitialized) {
+      try {
+        await _rendererBinding.initialize();
+        _rendererInitialized = true;
+      } catch (_) {
+        if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
+        _publishStateFailure();
+        throw StateError('WebRTC initialization failed');
+      }
+      if (!_isLifecycleGenerationCurrent(generation)) return;
+    }
+
     final iceServers = <Map<String, dynamic>>[
       const {'urls': 'stun:stun.l.google.com:19302'},
       ...turnServers.map((server) => server.toWebRtc()),
     ];
-    final peer = await _peerFactory(
-      {'iceServers': iceServers, 'sdpSemantics': 'unified-plan'},
-      {'mandatory': <String, dynamic>{}, 'optional': <Map<String, dynamic>>[]},
-    );
-    _peer = peer;
-    _movieVideoTransceiver = await peer.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
-    );
-    _movieAudioTransceiver = await peer.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
-    );
-    _hostVoiceTransceiver = await peer.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
-    );
-    _viewerVoiceTransceiver = await peer.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendOnly),
-    );
-    _viewerVoiceSender = _viewerVoiceTransceiver!.sender;
-    _localVoice.bindSender(_viewerVoiceSender);
+    RTCPeerConnection? provisionalPeer;
+    var provisionalCleaned = false;
+    try {
+      provisionalPeer = await _peerFactory(
+        {'iceServers': iceServers, 'sdpSemantics': 'unified-plan'},
+        {
+          'mandatory': <String, dynamic>{},
+          'optional': <Map<String, dynamic>>[],
+        },
+      );
+      final peer = provisionalPeer;
+      Future<bool> cleanIfStale() async {
+        if (_isLifecycleGenerationCurrent(generation)) return false;
+        final errors = await _cleanupPeer(peer);
+        provisionalCleaned = true;
+        _recordDeferredLifecycleErrors(errors);
+        if (errors.isNotEmpty) {
+          throw StateError('WebRTC provisional cleanup failed');
+        }
+        return true;
+      }
+
+      if (await cleanIfStale()) return;
+      final movieVideo = await peer.addTransceiver(
+        kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+        init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+      );
+      if (await cleanIfStale()) return;
+      final movieAudio = await peer.addTransceiver(
+        kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
+        init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+      );
+      if (await cleanIfStale()) return;
+      final hostVoice = await peer.addTransceiver(
+        kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
+        init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+      );
+      if (await cleanIfStale()) return;
+      final viewerVoice = await peer.addTransceiver(
+        kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
+        init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendOnly),
+      );
+      if (await cleanIfStale()) return;
+
+      _installPeerCallbacks(peer, generation);
+      _peer = peer;
+      _movieVideoTransceiver = movieVideo;
+      _movieAudioTransceiver = movieAudio;
+      _hostVoiceTransceiver = hostVoice;
+      _viewerVoiceTransceiver = viewerVoice;
+      _viewerVoiceSender = viewerVoice.sender;
+      _localVoice.bindSender(_viewerVoiceSender);
+      _resetting = false;
+    } catch (_) {
+      if (provisionalPeer != null && !provisionalCleaned) {
+        if (identical(_peer, provisionalPeer)) {
+          _peer = null;
+          _movieVideoTransceiver = null;
+          _movieAudioTransceiver = null;
+          _hostVoiceTransceiver = null;
+          _viewerVoiceTransceiver = null;
+          _viewerVoiceSender = null;
+          _localVoice.bindSender(null);
+        }
+        final cleanupErrors = await _cleanupPeer(provisionalPeer);
+        _recordDeferredLifecycleErrors(cleanupErrors);
+      }
+      if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
+      _publishStateFailure();
+      throw StateError('WebRTC initialization failed');
+    }
+  }
+
+  void _installPeerCallbacks(RTCPeerConnection peer, int generation) {
     peer.onIceCandidate = (candidate) {
+      if (!_ownsPeer(peer, generation)) return;
       final value = candidate.candidate;
       if (value == null || value.isEmpty) return;
       onLocalIce?.call(
@@ -132,13 +215,23 @@ class WebRtcViewer {
         ),
       );
     };
-    peer.onTrack = (event) => _routeTrack(event, peerGeneration);
-    peer.onConnectionState = (state) => _connectionStates.add(state.name);
-    peer.onIceConnectionState = (state) => _iceStates.add(state.name);
+    peer.onTrack = (event) => _routeTrack(event, peer, generation);
+    peer.onConnectionState = (state) {
+      if (!_ownsPeer(peer, generation) || _connectionStates.isClosed) return;
+      _connectionStates.add(state.name);
+    };
+    peer.onIceConnectionState = (state) {
+      if (!_ownsPeer(peer, generation) || _iceStates.isClosed) return;
+      _iceStates.add(state.name);
+    };
   }
 
-  Future<void> _routeTrack(RTCTrackEvent event, int generation) async {
-    final operation = _handleTrack(event, generation);
+  Future<void> _routeTrack(
+    RTCTrackEvent event,
+    RTCPeerConnection peer,
+    int generation,
+  ) async {
+    final operation = _handleTrack(event, peer, generation);
     _hostTrackRoutes.add(operation);
     try {
       await operation;
@@ -147,8 +240,12 @@ class WebRtcViewer {
     }
   }
 
-  Future<void> _handleTrack(RTCTrackEvent event, int generation) async {
-    if (!_isPeerGenerationCurrent(generation)) return;
+  Future<void> _handleTrack(
+    RTCTrackEvent event,
+    RTCPeerConnection peer,
+    int generation,
+  ) async {
+    if (!_ownsPeer(peer, generation)) return;
     if (_matches(event, _movieVideoTransceiver)) {
       if (event.track.kind == 'video' && event.streams.isNotEmpty) {
         _rendererBinding.setStream(event.streams.first);
@@ -159,7 +256,7 @@ class WebRtcViewer {
         event.track.kind != 'audio') {
       return;
     }
-    await _replaceHostVoiceTrack(event.track, generation);
+    await _replaceHostVoiceTrack(event.track, peer, generation);
   }
 
   bool _matches(RTCTrackEvent event, RTCRtpTransceiver? reserved) {
@@ -176,16 +273,25 @@ class WebRtcViewer {
 
   Future<void> _replaceHostVoiceTrack(
     MediaStreamTrack track,
+    RTCPeerConnection peer,
     int generation,
   ) async {
-    if (!_isPeerGenerationCurrent(generation)) {
+    if (!_ownsPeer(peer, generation)) {
       await _queueHostVoiceVolume(track, 0.0);
       return;
     }
+    ++_hostVolumeRevision;
     final oldTrack = _hostVoiceTrack;
     if (identical(oldTrack, track)) {
-      await _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
-      if (!_isPeerGenerationCurrent(generation)) {
+      final revision = ++_hostVolumeRevision;
+      await _queueHostVoiceVolume(
+        track,
+        effectiveHostVoiceVolume,
+        generation: generation,
+        revision: revision,
+        reportFailure: true,
+      );
+      if (!_ownsPeer(peer, generation)) {
         await _queueHostVoiceVolume(track, 0.0);
       }
       return;
@@ -193,26 +299,33 @@ class WebRtcViewer {
     if (oldTrack != null) {
       oldTrack.onEnded = null;
       await _queueHostVoiceVolume(oldTrack, 0.0);
-      if (!_isPeerGenerationCurrent(generation)) {
+      if (!_ownsPeer(peer, generation)) {
         await _queueHostVoiceVolume(track, 0.0);
         return;
       }
     }
-    if (!_isPeerGenerationCurrent(generation)) {
+    if (!_ownsPeer(peer, generation)) {
       await _queueHostVoiceVolume(track, 0.0);
       return;
     }
     _hostVoiceTrack = track;
     track.onEnded = () {
-      if (!_isPeerGenerationCurrent(generation) ||
-          !identical(_hostVoiceTrack, track)) {
+      if (!_ownsPeer(peer, generation) || !identical(_hostVoiceTrack, track)) {
         return;
       }
+      ++_hostVolumeRevision;
       _hostVoiceTrack = null;
       _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
     };
-    await _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
-    if (!_isPeerGenerationCurrent(generation)) {
+    final revision = ++_hostVolumeRevision;
+    await _queueHostVoiceVolume(
+      track,
+      effectiveHostVoiceVolume,
+      generation: generation,
+      revision: revision,
+      reportFailure: true,
+    );
+    if (!_ownsPeer(peer, generation)) {
       if (identical(_hostVoiceTrack, track)) _hostVoiceTrack = null;
       track.onEnded = null;
       await _queueHostVoiceVolume(track, 0.0);
@@ -232,7 +345,16 @@ class WebRtcViewer {
   Future<void> applyHostVoiceState(VoiceState state) async {
     if (_disposed || _resetting) return;
     _setHostVoiceState(state);
-    await _applyHostVoiceVolume();
+    final track = _hostVoiceTrack;
+    final revision = ++_hostVolumeRevision;
+    if (track == null) return;
+    await _queueHostVoiceVolume(
+      track,
+      effectiveHostVoiceVolume,
+      generation: _peerGeneration,
+      revision: revision,
+      reportFailure: true,
+    );
   }
 
   Future<void> setHostVoiceVolume(num volume) async {
@@ -241,7 +363,16 @@ class WebRtcViewer {
     if (!_hostVoiceVolumes.isClosed) {
       _hostVoiceVolumes.add(_hostVoiceSettings.selectedVolume);
     }
-    await _applyHostVoiceVolume();
+    final track = _hostVoiceTrack;
+    final revision = ++_hostVolumeRevision;
+    if (track == null) return;
+    await _queueHostVoiceVolume(
+      track,
+      effectiveHostVoiceVolume,
+      generation: _peerGeneration,
+      revision: revision,
+      reportFailure: true,
+    );
   }
 
   void _setHostVoiceState(VoiceState state) {
@@ -249,24 +380,38 @@ class WebRtcViewer {
     if (!_hostVoiceStates.isClosed) _hostVoiceStates.add(state);
   }
 
-  Future<void> _applyHostVoiceVolume() {
-    final track = _hostVoiceTrack;
-    if (track == null) return Future<void>.value();
-    return _queueHostVoiceVolume(track, effectiveHostVoiceVolume);
-  }
-
-  Future<void> _queueHostVoiceVolume(MediaStreamTrack track, double volume) {
+  Future<void> _queueHostVoiceVolume(
+    MediaStreamTrack track,
+    double volume, {
+    int? generation,
+    int? revision,
+    bool reportFailure = false,
+  }) {
     return _remoteVolumeQueue.run(() async {
       try {
         await _setTrackVolume(volume, track);
       } catch (_) {
-        if (!_resetting && !_disposed) {
+        if (reportFailure &&
+            generation != null &&
+            revision != null &&
+            _ownsHostVolumeRequest(track, generation, revision)) {
           _setHostVoiceState(const VoiceState(phase: VoicePhase.unavailable));
+          _publishStateFailure();
         }
-        _publishStateFailure();
       }
     });
   }
+
+  bool _ownsHostVolumeRequest(
+    MediaStreamTrack track,
+    int generation,
+    int revision,
+  ) =>
+      !_disposed &&
+      !_resetting &&
+      _peerGeneration == generation &&
+      _hostVolumeRevision == revision &&
+      identical(_hostVoiceTrack, track);
 
   void _publishStateFailure() {
     if (!_stateFailures.isClosed) _stateFailures.add(null);
@@ -275,6 +420,9 @@ class WebRtcViewer {
   Future<String> acceptOffer(String sdp) async {
     final peer = _requirePeer();
     await peer.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    if (!identical(_peer, peer) || _disposed || _resetting) {
+      throw StateError('WebRTC viewer session changed');
+    }
     _remoteDescriptionSet = true;
     for (final candidate in _pendingRemoteIce) {
       await peer.addCandidate(candidate);
@@ -304,40 +452,54 @@ class WebRtcViewer {
 
   RTCPeerConnection _requirePeer() {
     final peer = _peer;
-    if (peer == null) throw StateError('WebRTC viewer is not initialized');
+    if (peer == null || _disposed || _resetting) {
+      throw StateError('WebRTC viewer is not initialized');
+    }
     return peer;
   }
 
   Future<void> resetSession() {
-    final pending = _resetPromise;
-    if (pending != null) return pending;
+    if (_disposed) return _disposePromise ?? Future<void>.value();
+    final generation = ++_peerGeneration;
+    ++_hostVolumeRevision;
     _resetting = true;
-    ++_peerGeneration;
-    final routes = _hostTrackRoutes.toList(growable: false);
-    final operation = _resetSession(routes);
+    final operation = _lifecycleQueue.run(() async {
+      final errors = await _teardownOwnedPeer();
+      if (_isLifecycleGenerationCurrent(generation)) _resetting = false;
+      if (errors.isNotEmpty) {
+        _publishStateFailure();
+        throw StateError('WebRTC cleanup failed');
+      }
+    });
     _resetPromise = operation;
     void finish() {
-      if (identical(_resetPromise, operation)) {
-        _resetPromise = null;
-        _resetting = false;
-      }
+      if (identical(_resetPromise, operation)) _resetPromise = null;
     }
 
     unawaited(operation.then((_) => finish(), onError: (_) => finish()));
     return operation;
   }
 
-  Future<void> _resetSession(List<Future<void>> staleRoutes) async {
+  Future<List<Object>> _teardownOwnedPeer() async {
+    final errors = <Object>[..._deferredLifecycleErrors];
+    _deferredLifecycleErrors.clear();
     onLocalIce = null;
-    _peer?.onTrack = null;
     _pendingRemoteIce.clear();
     _remoteDescriptionSet = false;
-    final hostVoiceTrack = _hostVoiceTrack;
+
+    final peer = _peer;
+    final hostTrack = _hostVoiceTrack;
+    final routes = _hostTrackRoutes.toList(growable: false);
+    _peer = null;
     _hostVoiceTrack = null;
-    if (hostVoiceTrack != null) hostVoiceTrack.onEnded = null;
-    _hostVoiceTransceiver = null;
     _movieVideoTransceiver = null;
     _movieAudioTransceiver = null;
+    _hostVoiceTransceiver = null;
+    _viewerVoiceTransceiver = null;
+    _viewerVoiceSender = null;
+    if (hostTrack != null) hostTrack.onEnded = null;
+    if (peer != null) errors.addAll(_detachPeerCallbacks(peer));
+
     _hostVoiceSettings.reset();
     if (!_hostVoiceStates.isClosed) {
       _hostVoiceStates.add(_hostVoiceSettings.state);
@@ -345,33 +507,102 @@ class WebRtcViewer {
     if (!_hostVoiceVolumes.isClosed) {
       _hostVoiceVolumes.add(_hostVoiceSettings.selectedVolume);
     }
-    await _localVoice.reset();
-    for (final route in staleRoutes) {
+
+    try {
+      await _localVoice.reset();
+    } catch (error) {
+      errors.add(error);
+    }
+    for (final route in routes) {
       try {
         await route;
-      } catch (_) {
-        _publishStateFailure();
+      } catch (error) {
+        errors.add(error);
       }
     }
-    _localVoice.bindSender(null);
-    _viewerVoiceSender = null;
-    _viewerVoiceTransceiver = null;
-    if (hostVoiceTrack != null) {
-      await _queueHostVoiceVolume(hostVoiceTrack, 0.0);
+    if (hostTrack != null) {
+      await _queueHostVoiceVolume(hostTrack, 0.0);
     } else {
       await _remoteVolumeQueue.idle;
     }
-    if (_rendererInitialized) _rendererBinding.setStream(null);
-    final peer = _peer;
-    _peer = null;
-    if (peer != null) {
-      await peer.close();
-      await peer.dispose();
+    _localVoice.bindSender(null);
+
+    if (_rendererInitialized) {
+      try {
+        _rendererBinding.setStream(null);
+      } catch (error) {
+        errors.add(error);
+      }
     }
+    if (peer != null) {
+      try {
+        await peer.close();
+      } catch (error) {
+        errors.add(error);
+      }
+      try {
+        await peer.dispose();
+      } catch (error) {
+        errors.add(error);
+      }
+    }
+    return errors;
   }
 
-  bool _isPeerGenerationCurrent(int generation) =>
-      !_disposed && !_resetting && _peerGeneration == generation;
+  List<Object> _detachPeerCallbacks(RTCPeerConnection peer) {
+    final errors = <Object>[];
+    try {
+      peer.onIceCandidate = null;
+    } catch (error) {
+      errors.add(error);
+    }
+    try {
+      peer.onTrack = null;
+    } catch (error) {
+      errors.add(error);
+    }
+    try {
+      peer.onConnectionState = null;
+    } catch (error) {
+      errors.add(error);
+    }
+    try {
+      peer.onIceConnectionState = null;
+    } catch (error) {
+      errors.add(error);
+    }
+    return errors;
+  }
+
+  Future<List<Object>> _cleanupPeer(RTCPeerConnection peer) async {
+    final errors = _detachPeerCallbacks(peer);
+    try {
+      await peer.close();
+    } catch (error) {
+      errors.add(error);
+    }
+    try {
+      await peer.dispose();
+    } catch (error) {
+      errors.add(error);
+    }
+    return errors;
+  }
+
+  void _recordDeferredLifecycleErrors(List<Object> errors) {
+    if (errors.isEmpty) return;
+    _deferredLifecycleErrors.addAll(errors);
+    _publishStateFailure();
+  }
+
+  bool _isLifecycleGenerationCurrent(int generation) =>
+      !_disposed && _peerGeneration == generation;
+
+  bool _ownsPeer(RTCPeerConnection peer, int generation) =>
+      !_disposed &&
+      !_resetting &&
+      _peerGeneration == generation &&
+      identical(_peer, peer);
 
   String? _nonEmpty(String? value) =>
       value == null || value.isEmpty ? null : value;
@@ -380,21 +611,49 @@ class WebRtcViewer {
     final pending = _disposePromise;
     if (pending != null) return pending;
     _disposed = true;
-    final operation = _dispose();
+    ++_peerGeneration;
+    ++_hostVolumeRevision;
+    _resetting = true;
+    final operation = _lifecycleQueue.run(_disposeLifecycle);
     _disposePromise = operation;
     return operation;
   }
 
-  Future<void> _dispose() async {
-    await resetSession();
-    await _localVoice.dispose();
-    if (_rendererInitialized) await _rendererBinding.dispose();
+  Future<void> _disposeLifecycle() async {
+    final errors = await _teardownOwnedPeer();
+    try {
+      await _localVoice.dispose();
+    } catch (error) {
+      errors.add(error);
+    }
+    if (_rendererInitialized) {
+      try {
+        await _rendererBinding.dispose();
+      } catch (error) {
+        errors.add(error);
+      }
+    }
     _rendererInitialized = false;
-    await _connectionStates.close();
-    await _iceStates.close();
-    await _hostVoiceStates.close();
-    await _hostVoiceVolumes.close();
-    await _localVoiceStates.close();
-    await _stateFailures.close();
+    if (errors.isNotEmpty) _publishStateFailure();
+
+    await _closeController(_connectionStates, errors);
+    await _closeController(_iceStates, errors);
+    await _closeController(_hostVoiceStates, errors);
+    await _closeController(_hostVoiceVolumes, errors);
+    await _closeController(_localVoiceStates, errors);
+    await _closeController(_stateFailures, errors);
+    if (errors.isNotEmpty) throw StateError('WebRTC disposal failed');
+  }
+
+  Future<void> _closeController<T>(
+    StreamController<T> controller,
+    List<Object> errors,
+  ) async {
+    if (controller.isClosed) return;
+    try {
+      await controller.close();
+    } catch (error) {
+      errors.add(error);
+    }
   }
 }

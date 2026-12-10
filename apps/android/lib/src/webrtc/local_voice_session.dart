@@ -29,9 +29,10 @@ class LocalVoiceSession {
   final PermissionFailureClassifier isPermissionFailure;
   final void Function(VoiceState state) onState;
   final void Function() onFailure;
-  final Set<MediaStreamTrack> _stoppedTracks = Set<MediaStreamTrack>.identity();
-  final Map<MediaStream, Future<void>> _streamCleanup =
-      Map<MediaStream, Future<void>>.identity();
+  final Expando<bool> _stoppedTracks = Expando<bool>('stopped tracks');
+  final Expando<Future<void>> _streamCleanup = Expando<Future<void>>(
+    'stream cleanup',
+  );
   RTCRtpSender? _sender;
   MediaStream? _localStream;
   MediaStreamTrack? _localTrack;
@@ -41,6 +42,7 @@ class LocalVoiceSession {
   Future<void>? _resetPromise;
   Future<void>? _disposePromise;
   final Map<int, Future<void>> _cancellationClears = {};
+  final Map<int, Future<void>> _cancellationMuteBarriers = {};
   final SerialOperationQueue _senderQueue = SerialOperationQueue();
   final SerialOperationQueue _muteQueue = SerialOperationQueue();
   int _generation = 0;
@@ -76,23 +78,21 @@ class LocalVoiceSession {
     return operation;
   }
 
-  Future<void> setMuted(bool muted) {
+  Future<void> setMuted(bool muted) async {
     final track = _localTrack;
-    if (_disposed || track == null || !_state.enabled) {
-      return Future<void>.value();
-    }
+    if (_disposed || track == null || !_state.enabled) return;
     final generation = _generation;
     final revision = ++_muteRevision;
-    return _muteQueue.run(() async {
+    var currentFailure = false;
+    await _muteQueue.run(() async {
       if (!_isCurrent(generation) || !identical(_localTrack, track)) return;
       try {
         await setMicrophoneMute(muted, track);
       } catch (_) {
-        if (_isCurrent(generation) &&
+        currentFailure =
+            _isCurrent(generation) &&
             identical(_localTrack, track) &&
-            revision == _muteRevision) {
-          await _makeUnavailable();
-        }
+            revision == _muteRevision;
         return;
       }
       if (!_isCurrent(generation) ||
@@ -102,13 +102,24 @@ class LocalVoiceSession {
       }
       _setState(VoiceState(phase: muted ? VoicePhase.muted : VoicePhase.live));
     });
+    if (currentFailure &&
+        _isCurrent(generation) &&
+        identical(_localTrack, track) &&
+        revision == _muteRevision) {
+      await _makeUnavailable();
+    }
   }
 
   Future<void> disable() => _disableCurrent();
 
   Future<void> reset() {
     final pending = _resetPromise;
-    if (pending != null) return pending;
+    if (pending != null &&
+        _state.phase == VoicePhase.off &&
+        _enablePromise == null &&
+        _localTrack == null) {
+      return pending;
+    }
     final operation = _disableCurrent(forceClear: true);
     _resetPromise = operation;
     void finish() {
@@ -129,9 +140,11 @@ class LocalVoiceSession {
     _enablePromise = null;
     final stream = _detachLocalStream();
     _state = const VoiceState.initial();
+    final cancellation = _beginCancellation(cancelledGeneration);
     final operation = _finishDispose(
       stream,
-      _beginSenderClear(cancelledGeneration),
+      cancellation.$1,
+      cancellation.$2,
       generation,
     );
     _disposePromise = operation;
@@ -158,7 +171,7 @@ class LocalVoiceSession {
     }
 
     if (!_isCurrent(generation)) {
-      await _awaitCancellationClear(generation);
+      await _awaitCancellation(generation);
       await _stopStream(stream);
       return;
     }
@@ -171,7 +184,8 @@ class LocalVoiceSession {
     if (track == null) {
       final unavailableGeneration = ++_generation;
       ++_muteRevision;
-      await _beginSenderClear(generation);
+      final cancellation = _beginCancellation(generation);
+      await Future.wait([cancellation.$1, cancellation.$2]);
       await _stopStream(stream);
       if (_isCurrent(unavailableGeneration)) {
         _setState(
@@ -182,7 +196,14 @@ class LocalVoiceSession {
       return;
     }
     if (!_isCurrent(generation)) {
-      await _awaitCancellationClear(generation);
+      await _awaitCancellation(generation);
+      await _stopStream(stream);
+      return;
+    }
+
+    await _muteQueue.idle;
+    if (!_isCurrent(generation)) {
+      await _awaitCancellation(generation);
       await _stopStream(stream);
       return;
     }
@@ -210,7 +231,8 @@ class LocalVoiceSession {
       if (!attached && _isCurrent(generation)) {
         final unavailableGeneration = ++_generation;
         ++_muteRevision;
-        await _beginSenderClear(generation);
+        final cancellation = _beginCancellation(generation);
+        await Future.wait([cancellation.$1, cancellation.$2]);
         await _stopStream(stream);
         if (_isCurrent(unavailableGeneration)) {
           _setState(
@@ -219,7 +241,7 @@ class LocalVoiceSession {
           );
         }
       } else {
-        await _awaitCancellationClear(generation);
+        await _awaitCancellation(generation);
         await _stopStream(stream);
       }
       return;
@@ -229,7 +251,8 @@ class LocalVoiceSession {
       track.onEnded = null;
       final unavailableGeneration = ++_generation;
       ++_muteRevision;
-      await _beginSenderClear(generation);
+      final cancellation = _beginCancellation(generation);
+      await Future.wait([cancellation.$1, cancellation.$2]);
       await _stopStream(stream);
       if (_isCurrent(unavailableGeneration)) {
         _setState(
@@ -243,6 +266,24 @@ class LocalVoiceSession {
     _localStream = stream;
     _localTrack = track;
     _localTrackEnded = ended;
+    var unmuted = false;
+    try {
+      await _muteQueue.run(() async {
+        if (!_isCurrent(generation) || !identical(_localTrack, track)) return;
+        await setMicrophoneMute(false, track);
+        if (_isCurrent(generation) && identical(_localTrack, track)) {
+          unmuted = true;
+        }
+      });
+    } catch (_) {
+      if (_isCurrent(generation) && identical(_localTrack, track)) {
+        await _makeUnavailable();
+      }
+      return;
+    }
+    if (!_isCurrent(generation) || !identical(_localTrack, track) || !unmuted) {
+      return;
+    }
     _setState(const VoiceState(phase: VoicePhase.live));
   }
 
@@ -253,7 +294,8 @@ class LocalVoiceSession {
     ++_muteRevision;
     _enablePromise = null;
     final stream = _detachLocalStream();
-    await _beginSenderClear(cancelledGeneration);
+    final cancellation = _beginCancellation(cancelledGeneration);
+    await Future.wait([cancellation.$1, cancellation.$2]);
     await _stopStream(stream);
     if (_isCurrent(generation)) {
       _setState(const VoiceState(phase: VoicePhase.unavailable), failure: true);
@@ -266,7 +308,8 @@ class LocalVoiceSession {
     ++_muteRevision;
     _enablePromise = null;
     final stream = _detachLocalStream();
-    await _beginSenderClear(cancelledGeneration);
+    final cancellation = _beginCancellation(cancelledGeneration);
+    await Future.wait([cancellation.$1, cancellation.$2]);
     await _stopStream(stream);
     if (_isCurrent(generation)) {
       _setState(const VoiceState(phase: VoicePhase.unavailable), failure: true);
@@ -282,10 +325,12 @@ class LocalVoiceSession {
     final stream = _detachLocalStream();
     final wasInactive = _state.phase == VoicePhase.off && stream == null;
     _state = const VoiceState.initial();
-    final clear = wasInactive && !forceClear
+    final cancellation = wasInactive && !forceClear
         ? null
-        : _beginSenderClear(cancelledGeneration);
-    if (clear != null) await clear;
+        : _beginCancellation(cancelledGeneration);
+    if (cancellation != null) {
+      await Future.wait([cancellation.$1, cancellation.$2]);
+    }
     await _stopStream(stream);
     if (_isCurrent(generation)) _setState(const VoiceState.initial());
   }
@@ -303,7 +348,11 @@ class LocalVoiceSession {
 
   Future<void> _stopStream(MediaStream? stream) {
     if (stream == null) return Future<void>.value();
-    return _streamCleanup.putIfAbsent(stream, () => _cleanupStream(stream));
+    final existing = _streamCleanup[stream];
+    if (existing != null) return existing;
+    final operation = _cleanupStream(stream);
+    _streamCleanup[stream] = operation;
+    return operation;
   }
 
   Future<void> _cleanupStream(MediaStream stream) async {
@@ -318,7 +367,8 @@ class LocalVoiceSession {
   }
 
   Future<void> _stopTrack(MediaStreamTrack track) async {
-    if (!_stoppedTracks.add(track)) return;
+    if (_stoppedTracks[track] == true) return;
+    _stoppedTracks[track] = true;
     track.onEnded = null;
     try {
       await track.stop();
@@ -340,8 +390,32 @@ class LocalVoiceSession {
     return clear;
   }
 
-  Future<void> _awaitCancellationClear(int generation) =>
-      _cancellationClears[generation] ?? Future<void>.value();
+  (Future<void>, Future<void>) _beginCancellation(int cancelledGeneration) {
+    final clear = _beginSenderClear(cancelledGeneration);
+    final muteBarrier = _muteQueue.idle;
+    _cancellationMuteBarriers[cancelledGeneration] = muteBarrier;
+    void finishMuteBarrier() {
+      if (identical(
+        _cancellationMuteBarriers[cancelledGeneration],
+        muteBarrier,
+      )) {
+        _cancellationMuteBarriers.remove(cancelledGeneration);
+      }
+    }
+
+    unawaited(
+      muteBarrier.then(
+        (_) => finishMuteBarrier(),
+        onError: (_) => finishMuteBarrier(),
+      ),
+    );
+    return (clear, muteBarrier);
+  }
+
+  Future<void> _awaitCancellation(int generation) => Future.wait([
+    _cancellationClears[generation] ?? Future<void>.value(),
+    _cancellationMuteBarriers[generation] ?? Future<void>.value(),
+  ]);
 
   Future<void> _replaceSenderTrack(MediaStreamTrack? track) =>
       _queueSenderMutation(() async {
@@ -360,9 +434,10 @@ class LocalVoiceSession {
   Future<void> _finishDispose(
     MediaStream? stream,
     Future<void> senderClear,
+    Future<void> muteBarrier,
     int generation,
   ) async {
-    await senderClear;
+    await Future.wait([senderClear, muteBarrier]);
     await _stopStream(stream);
     if (_generation == generation) _sender = null;
   }
