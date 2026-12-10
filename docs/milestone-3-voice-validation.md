@@ -1,6 +1,6 @@
 # Milestone 3 Voice — kabul ve kanıt şablonu
 
-> **Durum:** Task 8 şablonu. Aşağıdaki tüm cihazlar arası/manual satırlar **NOT RUN** durumundadır. Task 9 çalıştırılmadan Milestone 3 kabulü veya direct/TURN başarısı iddia edilmez.
+> **Durum:** Task 9 ortam değerlendirmesi **BLOCKED**. Direct/TURN başarısı veya Milestone 3 medya kabulü iddia edilmez; blocker ayrıntıları aşağıdadır.
 
 ## Amaç ve kapsam
 
@@ -99,9 +99,9 @@ Her direct ve TURN run için ayrı doldurun.
 
 | Alan | Direct ICE | Forced TURN |
 |---|---|---|
-| Durum | NOT RUN | NOT RUN |
+| Durum | BLOCKED | BLOCKED |
 | Tarih/saat (TZ ile) | — | — |
-| Git SHA | — | — |
+| Git SHA | `f505279` | `f505279` |
 | Kanıt dizini | `_progress/milestone-3-voice/direct/` | `_progress/milestone-3-voice/turn/` |
 | Backend URL (credential/query/fragment yok) | — | — |
 | Chrome sürümü | — | — |
@@ -113,32 +113,32 @@ Her direct ve TURN run için ayrı doldurun.
 | Seçilen candidate pair tipi/protokolü | — | — (`relay` zorunlu) |
 | Pair kanıt dosyası | — | — |
 | Gözlemci | — | — |
-| Blocker/issue bağlantısı | — | — |
+| Blocker/issue bağlantısı | Android hedefi/AVD yok | Android hedefi/AVD ve TURN laboratuvarı yok |
 
 ## Kabul matrisi
 
-Tüm satırlar Task 9'a kadar **NOT RUN** kalır. Her satır için durum, tarih, gözlenen sonuç ve redacted kanıt yolu doldurulur.
+Task 9 ortam değerlendirmesinde Android hedefi bulunmadığı için tüm cihazlar arası satırlar **BLOCKED** olarak kaydedildi. Çalıştırılmamış satırlar PASS sayılmaz; altyapı hazır olduğunda sonuç ve redacted kanıt yolu güncellenir.
 
 | ID | Senaryo | Beklenen sonuç | Direct | Forced TURN | Kanıt |
 |---|---|---|---|---|---|
-| V01 | Odayı oluştur ve Android ile katıl; hiçbir mic düğmesine basma | İki mic `off`; permission prompt ve OS mic indicator yok; film video/sesi çalışır | NOT RUN | NOT RUN | — |
-| V02 | Host mic'i açık kullanıcı eylemiyle etkinleştir | Chrome izin ister; host voice Android'de duyulur; film sesi sürer | NOT RUN | NOT RUN | — |
-| V03 | Android mic'i açık kullanıcı eylemiyle etkinleştir | Android `RECORD_AUDIO` runtime izni ister; viewer voice Chrome'da duyulur | NOT RUN | NOT RUN | — |
-| V04 | Host mic mute → unmute | Yalnız host voice kesilir/geri gelir; Android remote state eşleşir; film etkilenmez | NOT RUN | NOT RUN | — |
-| V05 | Android mic mute → unmute | Yalnız viewer voice kesilir/geri gelir; Chrome remote state eşleşir; film etkilenmez | NOT RUN | NOT RUN | — |
-| V06 | Host mic'i tamamen disable et | Host track kapanır, durum `off`; viewer voice ve film devam eder | NOT RUN | NOT RUN | — |
-| V07 | Android mic'i tamamen disable et | Viewer track kapanır, durum `off`; host voice ve film devam eder | NOT RUN | NOT RUN | — |
-| V08 | Android'de host voice mute/volume değiştir; sistem film medya sesini ayrıca değiştir | Host voice kontrolü film track'ini değiştirmez; film ve voice düzeyleri bağımsız gözlenir | NOT RUN | NOT RUN | — |
-| V09 | Chrome'da Android voice volume değiştir; tab/movie audioyu ayrıca gözle | Viewer voice kontrolü movie/tab audioyu değiştirmez | NOT RUN | NOT RUN | — |
-| V10 | Film oynarken pause, kısa konuşma, resume | Pause sırasında iki yönlü voice devam eder; resume playback revision ile sürer | NOT RUN | NOT RUN | — |
-| V11 | Android mic iznini reddet | Android `denied`; movie-only oturum devam eder; host tarafı güvenli remote state gösterir | NOT RUN | NOT RUN | — |
-| V12 | Chrome mic iznini reddet/revoke et | Chrome `denied`/`unavailable`; movie ve Android voice yolu devam eder | NOT RUN | NOT RUN | — |
-| V13 | Aktif local mic track'ini platform/device üzerinden sonlandır (iki taraf ayrı run) | İlgili taraf `unavailable`/disabled; sender temizlenir; movie-only devam eder | NOT RUN | NOT RUN | — |
-| V14 | Bağlantı hatası sonrası **Yeniden dene** | Eski mic/peer kaynakları kapanır; yeni oturumda mic `off`, otomatik prompt/capture yok | NOT RUN | NOT RUN | — |
-| V15 | Android odadan ayrıl, sonra yeniden katıl | Android mic indicator kapanır; track/stream temizlenir; yeniden katılım `off` başlar | NOT RUN | NOT RUN | — |
-| V16 | Host odayı bitir | Her iki mic kapanır; Android `room.ended` akışında kaynakları temizler | NOT RUN | NOT RUN | — |
-| V17 | Voice açıkken karşı peer'i geçici olarak erişilemez yap | `PEER_UNAVAILABLE` güvenli işlenir; payload/credential loga sızmaz; cleanup tekrar çalışabilir | NOT RUN | NOT RUN | — |
-| V18 | Redacted Chrome/Android/backend log ve UI hierarchy incelemesi | Token, SDP, TURN credential, device label ve track ID yok; mic state/controls erişilebilir | NOT RUN | NOT RUN | — |
+| V01 | Odayı oluştur ve Android ile katıl; hiçbir mic düğmesine basma | İki mic `off`; permission prompt ve OS mic indicator yok; film video/sesi çalışır | BLOCKED | BLOCKED | — |
+| V02 | Host mic'i açık kullanıcı eylemiyle etkinleştir | Chrome izin ister; host voice Android'de duyulur; film sesi sürer | BLOCKED | BLOCKED | — |
+| V03 | Android mic'i açık kullanıcı eylemiyle etkinleştir | Android `RECORD_AUDIO` runtime izni ister; viewer voice Chrome'da duyulur | BLOCKED | BLOCKED | — |
+| V04 | Host mic mute → unmute | Yalnız host voice kesilir/geri gelir; Android remote state eşleşir; film etkilenmez | BLOCKED | BLOCKED | — |
+| V05 | Android mic mute → unmute | Yalnız viewer voice kesilir/geri gelir; Chrome remote state eşleşir; film etkilenmez | BLOCKED | BLOCKED | — |
+| V06 | Host mic'i tamamen disable et | Host track kapanır, durum `off`; viewer voice ve film devam eder | BLOCKED | BLOCKED | — |
+| V07 | Android mic'i tamamen disable et | Viewer track kapanır, durum `off`; host voice ve film devam eder | BLOCKED | BLOCKED | — |
+| V08 | Android'de host voice mute/volume değiştir; sistem film medya sesini ayrıca değiştir | Host voice kontrolü film track'ini değiştirmez; film ve voice düzeyleri bağımsız gözlenir | BLOCKED | BLOCKED | — |
+| V09 | Chrome'da Android voice volume değiştir; tab/movie audioyu ayrıca gözle | Viewer voice kontrolü movie/tab audioyu değiştirmez | BLOCKED | BLOCKED | — |
+| V10 | Film oynarken pause, kısa konuşma, resume | Pause sırasında iki yönlü voice devam eder; resume playback revision ile sürer | BLOCKED | BLOCKED | — |
+| V11 | Android mic iznini reddet | Android `denied`; movie-only oturum devam eder; host tarafı güvenli remote state gösterir | BLOCKED | BLOCKED | — |
+| V12 | Chrome mic iznini reddet/revoke et | Chrome `denied`/`unavailable`; movie ve Android voice yolu devam eder | BLOCKED | BLOCKED | — |
+| V13 | Aktif local mic track'ini platform/device üzerinden sonlandır (iki taraf ayrı run) | İlgili taraf `unavailable`/disabled; sender temizlenir; movie-only devam eder | BLOCKED | BLOCKED | — |
+| V14 | Bağlantı hatası sonrası **Yeniden dene** | Eski mic/peer kaynakları kapanır; yeni oturumda mic `off`, otomatik prompt/capture yok | BLOCKED | BLOCKED | — |
+| V15 | Android odadan ayrıl, sonra yeniden katıl | Android mic indicator kapanır; track/stream temizlenir; yeniden katılım `off` başlar | BLOCKED | BLOCKED | — |
+| V16 | Host odayı bitir | Her iki mic kapanır; Android `room.ended` akışında kaynakları temizler | BLOCKED | BLOCKED | — |
+| V17 | Voice açıkken karşı peer'i geçici olarak erişilemez yap | `PEER_UNAVAILABLE` güvenli işlenir; payload/credential loga sızmaz; cleanup tekrar çalışabilir | BLOCKED | BLOCKED | — |
+| V18 | Redacted Chrome/Android/backend log ve UI hierarchy incelemesi | Token, SDP, TURN credential, device label ve track ID yok; mic state/controls erişilebilir | BLOCKED | BLOCKED | — |
 
 ## Senaryo kanıt kaydı şablonu
 
@@ -174,14 +174,22 @@ Gözlemci:
 
 Bu checklist'in tamamlanması tek başına acceptance değildir; V01–V18 satırlarının sonuç ve kanıtları ayrıca doldurulmalıdır.
 
+## Task 9 ortam değerlendirmesi — 2026-12-10
+
+- `adb devices -l` Android hedefi göstermedi; `flutter devices` yalnız macOS ve Chrome hedeflerini gösterdi.
+- Android SDK emulator aracı kurulu olsa da hiçbir AVD/system image yoktu. API 35 ARM system image fetch denemesi remote manifest/package erişimi başarısız olduğu için tamamlanamadı; yeni lisans otomatik kabul edilmedi.
+- Repository `.env`/`.env.local` dosyası ve çalışan TURN listener bulunmadı. Relay-only policy sağlayan mevcut script/CLI veya laboratuvar ağ kuralı da yoktu; bu nedenle forced TURN pair doğrulanamaz.
+- Chrome, build edilmiş extension ve yerel backend başlatılabildi; ancak Android peer olmadan çift yönlü medya, izin, mute/volume ve cleanup matrisi çalıştırılamadı. Geçici backend/browser süreçleri değerlendirme sonunda kapatıldı.
+- Sonuç **BLOCKED**; satırlar çalıştırılmış veya PASS sayılmamıştır. Fiziksel Android cihaz/AVD ve forced TURN laboratuvarı hazır olduğunda bu belge üzerinden yeniden çalıştırılmalıdır.
+
 ## Task 9 sonuç özeti
 
 | Sonuç | Değer |
 |---|---|
-| Direct ICE | NOT RUN |
-| Forced TURN | NOT RUN |
-| Permission/failure isolation | NOT RUN |
-| Retry/leave/room-end cleanup | NOT RUN |
-| Privacy/log review | NOT RUN |
-| Genel Milestone 3 kabulü | NOT RUN |
-| Açık blocker'lar | — |
+| Direct ICE | BLOCKED — Android hedefi/AVD yok |
+| Forced TURN | BLOCKED — Android hedefi/AVD ve relay-only TURN laboratuvarı yok |
+| Permission/failure isolation | BLOCKED — Android runtime permission gözlemi yapılamadı |
+| Retry/leave/room-end cleanup | BLOCKED — cihazlar arası run yok |
+| Privacy/log review | BLOCKED — manual cihaz/browser run logları yok |
+| Genel Milestone 3 kabulü | BLOCKED — manual medya kabulü tamamlanmadı |
+| Açık blocker'lar | Android hedefi/AVD; güvenli TURN config + gerçek relay-only topoloji |
