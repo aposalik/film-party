@@ -27,6 +27,20 @@ void main() {
     expect(invite.roomId, room);
   });
 
+  test('strips an encoded fragment from a custom-scheme backend', () {
+    const backendSecret = 'encoded-backend-fragment-secret';
+    final invite = InviteParser.parse(
+      'watchtogether://join?backend=https%3A%2F%2Fexample.com%3A8443%2Fapi%23token%3D$backendSecret&room=$room#token=$token',
+    );
+
+    expect(invite.backend.scheme, 'https');
+    expect(invite.backend.host, 'example.com');
+    expect(invite.backend.port, 8443);
+    expect(invite.backend.path, '/api');
+    expect(invite.backend.hasFragment, isFalse);
+    expect(invite.backend.toString(), isNot(contains(backendSecret)));
+  });
+
   test('rewrites localhost only when requested without retaining secrets', () {
     final rewritten = InviteParser.parse(
       'http://127.0.0.1:3000/join/$room#token=$token',

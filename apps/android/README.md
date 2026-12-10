@@ -112,7 +112,7 @@ Bu not TLS doğrulamasını kapatmaz; sertifika kontrolünü devre dışı bıra
 ## Mimari
 
 - `lib/src/invite`: normal/custom davet ayrıştırma, fragment sanitization ve emülatör adres dönüşümü
-- `lib/src/protocol`: `packages/protocol` ile aynı strict protocol-v1 envelope ve mesaj modelleri
+- `lib/src/protocol`: protocol-v1 mesaj modelleri; `voice.state` için shared schema ile uyumlu exact-key envelope/payload, UUID `eventId` ve canonical UTC `sentAt` doğrulaması
 - `lib/src/network`: join/TURN HTTP API ve önce kimlik doğrulayan WebSocket istemcisi
 - `lib/src/webrtc`: film, host voice ve viewer mic için ayrı Unified Plan track/transceiver yaşam döngüsü
 - `lib/src/controller`: bağlantı, playback, chat, voice durumu ve oturum cleanup koordinasyonu
