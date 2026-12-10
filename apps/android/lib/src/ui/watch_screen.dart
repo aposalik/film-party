@@ -48,12 +48,18 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   Future<void> _toggleFullscreen() async {
-    _fullscreen = !_fullscreen;
-    _showFullscreenOverlay = true;
-    await SystemChrome.setEnabledSystemUIMode(
-      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
-    );
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {
+      _fullscreen = !_fullscreen;
+      _showFullscreenOverlay = true;
+    });
+    try {
+      await SystemChrome.setEnabledSystemUIMode(
+        _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      );
+    } catch (_) {
+      // System UI may be detached in widget tests or during shutdown.
+    }
   }
 
   void _openChatDrawer() {
@@ -281,6 +287,57 @@ class _VideoPane extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        if (fullscreen &&
+            (controller.localVoiceState.phase == VoicePhase.live ||
+                controller.localVoiceState.phase == VoicePhase.muted))
+          Positioned(
+            left: 12,
+            bottom: 12,
+            child: Semantics(
+              liveRegion: true,
+              label: controller.localVoiceState.phase == VoicePhase.live
+                  ? 'Mikrofon açık'
+                  : 'Mikrofon sessiz',
+              child: Container(
+                key: const Key('fullscreenMicIndicator'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xff10141f).withValues(alpha: 0.88),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: const Color(0xff7c9cff).withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      controller.localVoiceState.phase == VoicePhase.live
+                          ? Icons.mic_rounded
+                          : Icons.mic_off_rounded,
+                      size: 16,
+                      color: controller.localVoiceState.phase == VoicePhase.live
+                          ? const Color(0xff34d399)
+                          : const Color(0xfffbbf24),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      controller.localVoiceState.phase == VoicePhase.live
+                          ? 'Mikrofon açık'
+                          : 'Mikrofon sessiz',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ],

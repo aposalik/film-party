@@ -34,6 +34,7 @@ class WatchController extends ChangeNotifier {
   final Future<void> Function() _enableWakelock;
   final Future<void> Function() _disableWakelock;
   final WebRtcViewer viewer;
+
   StreamSubscription<ServerEvent>? _controlSubscription;
   StreamSubscription<String>? _connectionSubscription;
   StreamSubscription<String>? _iceSubscription;
@@ -45,15 +46,18 @@ class WatchController extends ChangeNotifier {
   Uri? _backend;
   String? _roomId;
   String? _viewerToken;
+  _SessionAttempt? _attempt;
+  _SessionAttempt? _wakelockOwner;
+  Future<void> _cleanupTail = Future<void>.value();
+  int _nextAttemptId = 0;
+  int _cleanupRevision = 0;
+  int _hostVoiceRevision = 0;
   bool _disposed = false;
   bool _authenticated = false;
-  int _sessionGeneration = 0;
-  Future<void> _voiceActionTail = Future<void>.value();
-  int _voiceActionsInFlight = 0;
-  bool _voiceEnabledDesired = false;
   ({bool enabled, bool muted})? _lastPublishedVoice;
   VoiceState _localVoiceState = const VoiceState.initial();
   VoiceState _hostVoiceState = const VoiceState.initial();
+  VoiceState _expectedHostVoiceState = const VoiceState.initial();
   double _selectedHostVoiceVolume = 1.0;
 
   WatchPhase phase = WatchPhase.idle;
@@ -76,7 +80,18 @@ class WatchController extends ChangeNotifier {
 
   Future<void> join(InviteDetails invite) async {
     if (phase == WatchPhase.joining || phase == WatchPhase.connecting) return;
-    await _cleanupSession(clearCredentials: true);
+    final cleanup = _beginCleanup(clearCredentials: true);
+    await cleanup.future;
+    if (!_ownsCleanup(cleanup.revision)) return;
+    final attempt = _createAttempt();
+    await _joinAttempt(attempt, invite);
+  }
+
+  Future<void> _joinAttempt(
+    _SessionAttempt attempt,
+    InviteDetails invite,
+  ) async {
+    if (!_isCurrentAttempt(attempt)) return;
     _lastInvite = invite;
     phase = WatchPhase.joining;
     errorMessage = null;
@@ -90,261 +105,396 @@ class WatchController extends ChangeNotifier {
         invite.roomId,
         invite.inviteToken,
       );
+      if (!_isCurrentAttempt(attempt)) return;
       debugPrint('WatchTogether: room join completed');
       _backend = invite.backend;
       _roomId = invite.roomId;
       _viewerToken = joined.viewerToken;
       _lastInvite = null;
-      await _connectSession();
+      await _connectSession(
+        attempt,
+        invite.backend,
+        invite.roomId,
+        joined.viewerToken,
+      );
     } on RoomApiException catch (error) {
-      _fail(_apiErrorMessage(error));
+      if (_isCurrentAttempt(attempt)) {
+        _fail(_apiErrorMessage(error), attempt);
+      }
     } catch (error) {
-      debugPrint('WatchTogether: join failed (${error.runtimeType})');
-      _fail('Odaya bağlanılamadı. Backend adresini ve ağı kontrol edin.');
+      if (_isCurrentAttempt(attempt)) {
+        debugPrint('WatchTogether: join failed (${error.runtimeType})');
+        _fail(
+          'Odaya bağlanılamadı. Backend adresini ve ağı kontrol edin.',
+          attempt,
+        );
+      }
     }
   }
 
-  Future<void> _connectSession() async {
-    final backend = _backend;
-    final roomId = _roomId;
-    final token = _viewerToken;
-    if (backend == null || roomId == null || token == null) {
-      throw StateError('Viewer credentials are unavailable');
-    }
+  Future<void> _connectSession(
+    _SessionAttempt attempt,
+    Uri backend,
+    String roomId,
+    String token,
+  ) async {
+    if (!_isCurrentAttempt(attempt)) return;
     phase = WatchPhase.connecting;
     errorMessage = null;
     _resetVoiceState();
     _notify();
-    final generation = ++_sessionGeneration;
+
     final turn = await _api.turnCredentials(backend, roomId, token);
+    if (!_isCurrentAttempt(attempt)) return;
     debugPrint('WatchTogether: TURN lookup completed');
     await viewer.initialize(turn);
-    if (!_isCurrentSession(generation)) return;
+    if (!_isCurrentAttempt(attempt)) return;
     debugPrint('WatchTogether: WebRTC viewer initialized');
-    viewer.onLocalIce = _control.sendIce;
+    _installSessionSubscriptions(attempt);
+
+    await _control.connect(RoomApi.socketUri(backend, roomId), token);
+    if (!_isCurrentAttempt(attempt)) return;
+    debugPrint('WatchTogether: control socket connected');
+    await _enableWakelock();
+    if (!_isCurrentAttempt(attempt)) {
+      final replacement = _wakelockOwner;
+      try {
+        await _disableWakelock();
+        if (replacement != null && _isCurrentAttempt(replacement)) {
+          await _enableWakelock();
+          if (_isCurrentAttempt(replacement)) {
+            _wakelockOwner = replacement;
+          } else {
+            await _disableWakelock();
+          }
+        }
+      } catch (_) {
+        // A stale attempt must not retain the platform wakelock.
+      }
+      return;
+    }
+    _wakelockOwner = attempt;
+    debugPrint('WatchTogether: wakelock enabled');
+  }
+
+  void _installSessionSubscriptions(_SessionAttempt attempt) {
+    if (!_isCurrentAttempt(attempt)) return;
+    viewer.onLocalIce = (ice) {
+      if (_isCurrentAttempt(attempt)) _control.sendIce(ice);
+    };
     _connectionSubscription = viewer.connectionStates.listen((value) {
-      if (!_isCurrentSession(generation)) return;
+      if (!_isCurrentAttempt(attempt)) return;
       connectionState = value;
       _notify();
     });
     _iceSubscription = viewer.iceStates.listen((value) {
-      if (!_isCurrentSession(generation)) return;
+      if (!_isCurrentAttempt(attempt)) return;
       iceState = value;
       _notify();
     });
     _localVoiceSubscription = viewer.localVoiceStates.listen(
-      (state) => _handleLocalVoiceState(state, generation),
+      (state) => _handleLocalVoiceState(state, attempt),
     );
     _hostVoiceSubscription = viewer.hostVoiceStates.listen((state) {
-      if (!_isCurrentSession(generation)) return;
+      if (!_isCurrentAttempt(attempt) || !hostConnected) return;
+      if (state.phase != _expectedHostVoiceState.phase) return;
       _hostVoiceState = state;
       _notify();
     });
     _hostVolumeSubscription = viewer.hostVoiceVolumes.listen((value) {
-      if (!_isCurrentSession(generation)) return;
+      if (!_isCurrentAttempt(attempt)) return;
       _selectedHostVoiceVolume = clampVoiceVolume(value);
       _notify();
     });
     _voiceFailureSubscription = viewer.stateFailures.listen((_) {
-      if (!_isCurrentSession(generation)) return;
+      if (!_isCurrentAttempt(attempt)) return;
       voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
       _notify();
     });
     _controlSubscription = _control.events.listen(
-      (event) => _handleEvent(event, generation),
+      (event) => _handleEvent(event, attempt),
       onError: (Object error) {
-        if (_isCurrentSession(generation)) {
-          _fail('Kontrol bağlantısı kesildi. Yeniden deneyin.');
+        if (_isCurrentAttempt(attempt)) {
+          _fail('Kontrol bağlantısı kesildi. Yeniden deneyin.', attempt);
         }
       },
     );
-    await _control.connect(RoomApi.socketUri(backend, roomId), token);
-    if (!_isCurrentSession(generation)) return;
-    debugPrint('WatchTogether: control socket connected');
-    await _enableWakelock();
-    debugPrint('WatchTogether: wakelock enabled');
   }
 
   Future<void> retry() async {
-    await _cleanupSession();
+    final backend = _backend;
+    final roomId = _roomId;
+    final token = _viewerToken;
+    final invite = _lastInvite;
+    final cleanup = _beginCleanup();
+    await cleanup.future;
+    if (!_ownsCleanup(cleanup.revision)) return;
+    final attempt = _createAttempt();
     try {
-      if (_viewerToken != null) {
-        await _connectSession();
-      } else if (_lastInvite != null) {
-        await join(_lastInvite!);
+      if (backend != null && roomId != null && token != null) {
+        await _connectSession(attempt, backend, roomId, token);
+      } else if (invite != null) {
+        await _joinAttempt(attempt, invite);
       }
     } on RoomApiException catch (error) {
-      _fail(_apiErrorMessage(error));
+      if (_isCurrentAttempt(attempt)) {
+        _fail(_apiErrorMessage(error), attempt);
+      }
     } catch (_) {
-      _fail('Yeniden bağlanılamadı. Backend adresini ve ağı kontrol edin.');
+      if (_isCurrentAttempt(attempt)) {
+        _fail(
+          'Yeniden bağlanılamadı. Backend adresini ve ağı kontrol edin.',
+          attempt,
+        );
+      }
     }
   }
 
-  Future<void> _handleEvent(ServerEvent event, int generation) async {
-    if (!_isCurrentSession(generation)) return;
+  Future<void> _handleEvent(ServerEvent event, _SessionAttempt attempt) async {
+    if (!_isCurrentAttempt(attempt)) return;
     try {
       switch (event) {
         case SessionAuthenticated():
+          if (!_isCurrentAttempt(attempt)) return;
           _authenticated = true;
           phase = WatchPhase.watching;
           _notify();
         case PresenceSnapshot():
+          if (!_isCurrentAttempt(attempt)) return;
           hostConnected = event.hostConnected;
-          if (!event.hostConnected) {
-            await _applyHostVoiceState(const VoiceState.initial(), generation);
+          if (event.hostConnected) {
+            _notify();
+          } else {
+            await _setHostVoiceState(
+              const VoiceState.initial(),
+              attempt,
+              revision: ++_hostVoiceRevision,
+            );
           }
-          _notify();
         case SignalOffer():
           if (event.from != ActorRole.host) return;
           final answer = await viewer.acceptOffer(event.sdp);
-          if (_isCurrentSession(generation)) _control.sendAnswer(answer);
+          if (_isCurrentAttempt(attempt)) _control.sendAnswer(answer);
         case SignalIce():
           if (event.ice.from == ActorRole.host) {
             await viewer.addRemoteIce(event.ice);
           }
         case PlaybackStateEvent():
+          if (!_isCurrentAttempt(attempt)) return;
           playback = reducePlayback(playback, event.state);
           _notify();
         case ChatMessage():
+          if (!_isCurrentAttempt(attempt)) return;
           chat.add(event);
           _notify();
         case RoomEnded():
+          if (!_isCurrentAttempt(attempt)) return;
           roomEndReason = event.reason;
           phase = WatchPhase.ended;
-          await _cleanupSession(clearCredentials: true);
+          _beginCleanup(clearCredentials: true);
           _notify();
         case ProtocolErrorEvent():
+          if (!_isCurrentAttempt(attempt)) return;
           if (event.currentState != null) {
             playback = reducePlayback(playback, event.currentState!);
           }
           errorMessage = _protocolErrorMessage(event.code, event.message);
           _notify();
         case VoiceStateEvent():
-          if (event.from == ActorRole.host) {
-            await _applyHostVoiceState(event.state, generation);
-          }
+          if (event.from != ActorRole.host || !hostConnected) return;
+          await _setHostVoiceState(
+            event.state,
+            attempt,
+            revision: ++_hostVoiceRevision,
+          );
         case SignalAnswer() || PlaybackCommandEvent():
           break;
       }
     } catch (_) {
-      _fail('Medya bağlantısı kurulamadı. Yeniden deneyin.');
+      if (_isCurrentAttempt(attempt)) {
+        _fail('Medya bağlantısı kurulamadı. Yeniden deneyin.', attempt);
+      }
     }
   }
 
+  Future<void> _setHostVoiceState(
+    VoiceState state,
+    _SessionAttempt attempt, {
+    required int revision,
+  }) async {
+    if (!_isCurrentAttempt(attempt) || revision != _hostVoiceRevision) return;
+    _expectedHostVoiceState = state;
+    _hostVoiceState = state;
+    _notify();
+    try {
+      await viewer.applyHostVoiceState(state);
+    } catch (_) {
+      if (_isCurrentAttempt(attempt) && revision == _hostVoiceRevision) {
+        voiceError = 'Ses kanalı kullanılamadı. Tekrar deneyin.';
+        _notify();
+      }
+      return;
+    }
+    if (!_isCurrentAttempt(attempt) || revision != _hostVoiceRevision) return;
+  }
+
   Future<void> enableMicrophone() {
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null) return Future<void>.value();
+    final epoch = attempt.voiceEpoch;
+    if (epoch.desiredEnabled) return epoch.tail;
     if (_localVoiceState.phase != VoicePhase.off &&
         _localVoiceState.phase != VoicePhase.denied &&
         _localVoiceState.phase != VoicePhase.unavailable) {
       return Future<void>.value();
     }
-    _voiceEnabledDesired = true;
-    return _queueVoiceAction((_) => viewer.enableMicrophone());
+    epoch.desiredEnabled = true;
+    epoch.desiredMuted = false;
+    return _queueVoiceAction(epoch, viewer.enableMicrophone);
   }
 
   Future<void> muteMicrophone() {
-    if (_localVoiceState.phase != VoicePhase.live) return Future<void>.value();
-    return _queueVoiceAction((_) => viewer.setMicrophoneMuted(true));
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null) return Future<void>.value();
+    final epoch = attempt.voiceEpoch;
+    if (!epoch.desiredEnabled && !_localVoiceState.enabled) {
+      return Future<void>.value();
+    }
+    if (epoch.desiredMuted) return epoch.tail;
+    epoch.desiredEnabled = true;
+    epoch.desiredMuted = true;
+    return _queueVoiceAction(epoch, () => viewer.setMicrophoneMuted(true));
   }
 
   Future<void> unmuteMicrophone() {
-    if (_localVoiceState.phase != VoicePhase.muted) return Future<void>.value();
-    return _queueVoiceAction((_) => viewer.setMicrophoneMuted(false));
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null) return Future<void>.value();
+    final epoch = attempt.voiceEpoch;
+    if (!epoch.desiredEnabled && !_localVoiceState.enabled) {
+      return Future<void>.value();
+    }
+    if (!epoch.desiredMuted) return epoch.tail;
+    epoch.desiredEnabled = true;
+    epoch.desiredMuted = false;
+    return _queueVoiceAction(epoch, () => viewer.setMicrophoneMuted(false));
   }
 
-  Future<void> disableMicrophone() async {
-    final generation = _sessionGeneration;
-    if (!_canUseVoice(generation) ||
-        (_localVoiceState.phase != VoicePhase.live &&
-            _localVoiceState.phase != VoicePhase.muted &&
-            _localVoiceState.phase != VoicePhase.requesting)) {
-      return;
+  Future<void> disableMicrophone() {
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null) return Future<void>.value();
+    final oldEpoch = attempt.voiceEpoch;
+    if (!oldEpoch.desiredEnabled &&
+        _localVoiceState.phase != VoicePhase.live &&
+        _localVoiceState.phase != VoicePhase.muted &&
+        _localVoiceState.phase != VoicePhase.requesting) {
+      return oldEpoch.tail;
     }
-    _voiceEnabledDesired = false;
-    _beginVoiceAction();
+
+    oldEpoch.valid = false;
+    final epoch = _VoiceActionEpoch(attempt);
+    attempt.voiceEpoch = epoch;
+    _localVoiceState = const VoiceState.initial();
+    _publishVoiceState(_localVoiceState, attempt);
+    _beginVoiceAction(epoch);
+    _notify();
+
+    late final Future<void> operation;
     try {
-      await viewer.disableMicrophone();
+      operation = viewer.disableMicrophone();
     } catch (_) {
-      if (_canUseVoice(generation)) {
-        voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
-      }
-    } finally {
-      _endVoiceAction(generation);
+      operation = Future<void>.error(StateError('Voice disable failed'));
     }
+    epoch.tail = operation.then<void>((_) {}, onError: (_) {});
+    return operation
+        .catchError((Object _) {
+          if (_ownsVoiceEpoch(epoch)) {
+            voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
+          }
+        })
+        .whenComplete(() => _endVoiceAction(epoch));
   }
 
-  Future<void> _queueVoiceAction(Future<void> Function(int generation) action) {
-    final generation = _sessionGeneration;
-    if (!_canUseVoice(generation)) return Future<void>.value();
-    _beginVoiceAction();
-    final operation = _voiceActionTail.then((_) async {
-      if (!_canUseVoice(generation)) return;
+  Future<void> _queueVoiceAction(
+    _VoiceActionEpoch epoch,
+    Future<void> Function() action,
+  ) {
+    if (!_ownsVoiceEpoch(epoch)) return Future<void>.value();
+    _beginVoiceAction(epoch);
+    final operation = epoch.tail.then((_) async {
+      if (!_ownsVoiceEpoch(epoch)) return;
       try {
-        await action(generation);
+        await action();
       } catch (_) {
-        if (_canUseVoice(generation)) {
+        if (_ownsVoiceEpoch(epoch)) {
           voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
         }
       }
     });
-    _voiceActionTail = operation.then<void>((_) {}, onError: (_) {});
-    return operation.whenComplete(() => _endVoiceAction(generation));
+    epoch.tail = operation.then<void>((_) {}, onError: (_) {});
+    return operation.whenComplete(() => _endVoiceAction(epoch));
   }
 
-  void _beginVoiceAction() {
-    _voiceActionsInFlight += 1;
-    voiceActionPending = true;
-    voiceError = null;
-    _notify();
+  void _beginVoiceAction(_VoiceActionEpoch epoch) {
+    epoch.pending += 1;
+    if (_ownsVoiceEpoch(epoch)) {
+      voiceActionPending = true;
+      voiceError = null;
+      _notify();
+    }
   }
 
-  void _endVoiceAction(int generation) {
-    if (!_isCurrentSession(generation)) return;
-    _voiceActionsInFlight = (_voiceActionsInFlight - 1)
-        .clamp(0, 1 << 20)
-        .toInt();
-    voiceActionPending = _voiceActionsInFlight > 0;
+  void _endVoiceAction(_VoiceActionEpoch epoch) {
+    if (!_ownsVoiceEpoch(epoch)) return;
+    epoch.pending = (epoch.pending - 1).clamp(0, 1 << 20).toInt();
+    voiceActionPending = epoch.pending > 0;
     _notify();
   }
 
   Future<void> setHostVoiceVolume(num volume) async {
-    final generation = _sessionGeneration;
-    if (!_canUseVoice(generation)) return;
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null) return;
     _selectedHostVoiceVolume = clampVoiceVolume(volume);
     _notify();
     try {
       await viewer.setHostVoiceVolume(_selectedHostVoiceVolume);
     } catch (_) {
-      if (_isCurrentSession(generation)) {
+      if (_isCurrentAttempt(attempt)) {
         voiceError = 'Ses düzeyi ayarlanamadı. Tekrar deneyin.';
         _notify();
       }
     }
   }
 
-  void _handleLocalVoiceState(VoiceState state, int generation) {
-    if (!_isCurrentSession(generation)) return;
-    if (state.enabled && !_voiceEnabledDesired) {
-      unawaited(Future<void>.microtask(viewer.disableMicrophone));
-      return;
-    }
-    if (state.phase == VoicePhase.denied ||
+  void _handleLocalVoiceState(VoiceState state, _SessionAttempt attempt) {
+    if (!_isCurrentAttempt(attempt)) return;
+    final epoch = attempt.voiceEpoch;
+    if (!_ownsVoiceEpoch(epoch)) return;
+
+    if (state.phase == VoicePhase.requesting) {
+      if (!epoch.desiredEnabled) return;
+    } else if (state.enabled) {
+      if (!epoch.desiredEnabled || state.muted != epoch.desiredMuted) return;
+    } else if (state.phase == VoicePhase.off) {
+      if (epoch.desiredEnabled) return;
+    } else if (state.phase == VoicePhase.denied ||
         state.phase == VoicePhase.unavailable) {
-      _voiceEnabledDesired = false;
+      epoch.desiredEnabled = false;
+      epoch.desiredMuted = false;
     }
+
     _localVoiceState = state;
     if (state.phase == VoicePhase.denied ||
         state.phase == VoicePhase.unavailable) {
       voiceError = 'Mikrofon kullanılamadı. Tekrar deneyin.';
-    } else if (state.phase == VoicePhase.live ||
-        state.phase == VoicePhase.muted) {
+    } else if (state.enabled) {
       voiceError = null;
     }
-    _publishVoiceState(state, generation);
+    _publishVoiceState(state, attempt);
     _notify();
   }
 
-  void _publishVoiceState(VoiceState state, int generation) {
-    if (!_canPublishVoice(generation)) return;
+  void _publishVoiceState(VoiceState state, _SessionAttempt attempt) {
+    if (!_canPublishVoice(attempt)) return;
     final next = (enabled: state.enabled, muted: state.muted);
     final previous = _lastPublishedVoice;
     if (previous == next) return;
@@ -353,28 +503,32 @@ class WatchController extends ChangeNotifier {
       _control.sendVoiceState(enabled: next.enabled, muted: next.muted);
       _lastPublishedVoice = next;
     } catch (_) {
-      if (_isCurrentSession(generation)) {
+      if (_isCurrentAttempt(attempt)) {
         voiceError = 'Mikrofon durumu gönderilemedi. Tekrar deneyin.';
       }
     }
   }
 
-  Future<void> _applyHostVoiceState(VoiceState state, int generation) async {
-    if (!_isCurrentSession(generation)) return;
-    _hostVoiceState = state;
-    await viewer.applyHostVoiceState(state);
-    if (_isCurrentSession(generation)) _notify();
+  _SessionAttempt? _activeVoiceAttempt() {
+    final attempt = _attempt;
+    if (attempt == null ||
+        !_isCurrentAttempt(attempt) ||
+        !_authenticated ||
+        phase != WatchPhase.watching) {
+      return null;
+    }
+    return attempt;
   }
 
-  bool _isCurrentSession(int generation) =>
-      !_disposed && generation == _sessionGeneration;
+  bool _ownsVoiceEpoch(_VoiceActionEpoch epoch) =>
+      epoch.valid &&
+      _isCurrentAttempt(epoch.attempt) &&
+      identical(epoch.attempt.voiceEpoch, epoch);
 
-  bool _canUseVoice(int generation) =>
-      _isCurrentSession(generation) &&
+  bool _canPublishVoice(_SessionAttempt attempt) =>
+      _isCurrentAttempt(attempt) &&
       _authenticated &&
       phase == WatchPhase.watching;
-
-  bool _canPublishVoice(int generation) => _canUseVoice(generation);
 
   void playPause() {
     final state = playback;
@@ -413,23 +567,30 @@ class WatchController extends ChangeNotifier {
     _control.sendChat(value);
   }
 
-  void _fail(String message) {
-    if (_disposed) return;
+  void _fail(String message, _SessionAttempt attempt) {
+    if (!_isCurrentAttempt(attempt)) return;
     errorMessage = message;
     phase = WatchPhase.error;
-    unawaited(_cleanupSession());
+    _beginCleanup();
     _notify();
   }
 
   Future<void> leave() async {
-    await _cleanupSession(clearCredentials: true);
+    final cleanup = _beginCleanup(clearCredentials: true);
     _lastInvite = null;
     phase = WatchPhase.idle;
     errorMessage = null;
     _notify();
+    await cleanup.future;
   }
 
-  Future<void> _cleanupSession({bool clearCredentials = false}) async {
+  _CleanupOperation _beginCleanup({bool clearCredentials = false}) {
+    final revision = ++_cleanupRevision;
+    final attempt = _attempt;
+    attempt?.voiceEpoch.valid = false;
+    _attempt = null;
+    _wakelockOwner = null;
+
     final published = _lastPublishedVoice;
     if (_authenticated && published?.enabled == true) {
       try {
@@ -440,44 +601,69 @@ class WatchController extends ChangeNotifier {
     }
     _authenticated = false;
     _lastPublishedVoice = null;
-    ++_sessionGeneration;
+    ++_hostVoiceRevision;
     _resetVoiceState();
+    hostConnected = false;
     viewer.onLocalIce = null;
-    await _controlSubscription?.cancel();
+
+    final controlSubscription = _controlSubscription;
+    final connectionSubscription = _connectionSubscription;
+    final iceSubscription = _iceSubscription;
+    final localVoiceSubscription = _localVoiceSubscription;
+    final hostVoiceSubscription = _hostVoiceSubscription;
+    final hostVolumeSubscription = _hostVolumeSubscription;
+    final voiceFailureSubscription = _voiceFailureSubscription;
     _controlSubscription = null;
-    await _connectionSubscription?.cancel();
     _connectionSubscription = null;
-    await _iceSubscription?.cancel();
     _iceSubscription = null;
-    await _localVoiceSubscription?.cancel();
     _localVoiceSubscription = null;
-    await _hostVoiceSubscription?.cancel();
     _hostVoiceSubscription = null;
-    await _hostVolumeSubscription?.cancel();
     _hostVolumeSubscription = null;
-    await _voiceFailureSubscription?.cancel();
     _voiceFailureSubscription = null;
-    await viewer.resetSession();
-    await _control.close();
+
     if (clearCredentials) {
       _backend = null;
       _roomId = null;
       _viewerToken = null;
     }
-    hostConnected = false;
-    try {
-      await _disableWakelock();
-    } catch (_) {
-      // Platform may already be detached during shutdown.
-    }
+
+    final operation = _cleanupTail.then((_) async {
+      await controlSubscription?.cancel();
+      await connectionSubscription?.cancel();
+      await iceSubscription?.cancel();
+      await localVoiceSubscription?.cancel();
+      await hostVoiceSubscription?.cancel();
+      await hostVolumeSubscription?.cancel();
+      await voiceFailureSubscription?.cancel();
+      await viewer.resetSession();
+      await _control.close();
+      try {
+        await _disableWakelock();
+      } catch (_) {
+        // Platform may already be detached during shutdown.
+      }
+    });
+    _cleanupTail = operation.then<void>((_) {}, onError: (_) {});
+    return _CleanupOperation(revision, operation);
   }
+
+  _SessionAttempt _createAttempt() {
+    final attempt = _SessionAttempt(++_nextAttemptId);
+    _attempt = attempt;
+    return attempt;
+  }
+
+  bool _isCurrentAttempt(_SessionAttempt attempt) =>
+      !_disposed && identical(_attempt, attempt);
+
+  bool _ownsCleanup(int revision) =>
+      !_disposed && _cleanupRevision == revision && _attempt == null;
 
   void _resetVoiceState() {
     _localVoiceState = const VoiceState.initial();
     _hostVoiceState = const VoiceState.initial();
+    _expectedHostVoiceState = const VoiceState.initial();
     _selectedHostVoiceVolume = 1.0;
-    _voiceActionsInFlight = 0;
-    _voiceEnabledDesired = false;
     voiceActionPending = false;
     voiceError = null;
   }
@@ -488,17 +674,46 @@ class WatchController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
-    unawaited(_disposeAsync());
+    final cleanup = _beginCleanup(clearCredentials: true);
+    unawaited(_disposeAsync(cleanup.future));
     super.dispose();
   }
 
-  Future<void> _disposeAsync() async {
-    await _cleanupSession(clearCredentials: true);
+  Future<void> _disposeAsync(Future<void> cleanup) async {
+    await cleanup;
     await _control.dispose();
     await viewer.dispose();
     _api.close();
   }
+}
+
+class _SessionAttempt {
+  _SessionAttempt(this.id) {
+    voiceEpoch = _VoiceActionEpoch(this);
+  }
+
+  final int id;
+  late _VoiceActionEpoch voiceEpoch;
+}
+
+class _VoiceActionEpoch {
+  _VoiceActionEpoch(this.attempt);
+
+  final _SessionAttempt attempt;
+  Future<void> tail = Future<void>.value();
+  bool valid = true;
+  bool desiredEnabled = false;
+  bool desiredMuted = false;
+  int pending = 0;
+}
+
+class _CleanupOperation {
+  const _CleanupOperation(this.revision, this.future);
+
+  final int revision;
+  final Future<void> future;
 }
 
 PlaybackState reducePlayback(PlaybackState? current, PlaybackState incoming) {

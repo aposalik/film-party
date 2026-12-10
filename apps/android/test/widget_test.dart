@@ -133,7 +133,14 @@ void main() {
     expect(find.text('Sessiz'), findsWidgets);
     await harness.controller.disableMicrophone();
 
-    harness.viewer.emitHost(VoicePhase.muted);
+    harness.control.add(
+      VoiceStateEvent(
+        'host-muted',
+        _testNow,
+        from: ActorRole.host,
+        state: const VoiceState(phase: VoicePhase.muted),
+      ),
+    );
     harness.viewer.emitVolume(.42);
     await tester.pump();
     expect(find.text('Sessiz'), findsWidgets);
@@ -142,7 +149,14 @@ void main() {
       .42,
     );
 
-    harness.viewer.emitHost(VoicePhase.off);
+    harness.control.add(
+      VoiceStateEvent(
+        'host-off',
+        _testNow,
+        from: ActorRole.host,
+        state: const VoiceState.initial(),
+      ),
+    );
     await tester.pump();
     expect(
       tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).value,
@@ -182,6 +196,48 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Açık'), findsWidgets);
     expect(tester.takeException(), isNull);
+    await harness.dispose(tester);
+  });
+
+  testWidgets('fullscreen mic privacy indicator survives hidden overlay', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(800, 360));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final harness = await _VoiceHarness.create();
+    await harness.controller.enableMicrophone();
+    expect(harness.controller.localVoiceState.phase, VoicePhase.live);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: WatchScreen(controller: harness.controller, renderVideo: false),
+      ),
+    );
+    tester
+        .widget<IconButton>(
+          find.ancestor(
+            of: find.byIcon(Icons.fullscreen_rounded),
+            matching: find.byType(IconButton),
+          ),
+        )
+        .onPressed!();
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.fullscreen_exit_rounded), findsOneWidget);
+    expect(find.byKey(const Key('fullscreenMicIndicator')), findsOneWidget);
+    expect(find.text('Mikrofon açık'), findsOneWidget);
+
+    await tester.tapAt(const Offset(100, 100));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('fullscreenMicIndicator')), findsOneWidget);
+    await harness.controller.muteMicrophone();
+    await tester.pump();
+    expect(find.text('Mikrofon sessiz'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await harness.controller.disableMicrophone();
+    await tester.pump();
+    expect(find.byKey(const Key('fullscreenMicIndicator')), findsNothing);
     await harness.dispose(tester);
   });
 
@@ -233,6 +289,7 @@ class _VoiceHarness {
     control.add(
       SessionAuthenticated('auth', _testNow, 'viewer', ActorRole.viewer),
     );
+    control.add(PresenceSnapshot('presence', _testNow, true, true));
     return _VoiceHarness(controller, control, viewer);
   }
 

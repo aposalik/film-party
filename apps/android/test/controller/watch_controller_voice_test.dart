@@ -15,19 +15,15 @@ void main() {
   late _FakeRoomApi api;
   late _FakeControlClient control;
   late _FakeViewer viewer;
+  late _FakeWakelock wakelock;
   late WatchController controller;
 
   setUp(() {
     api = _FakeRoomApi();
     control = _FakeControlClient();
     viewer = _FakeViewer();
-    controller = WatchController(
-      api: api,
-      control: control,
-      viewer: viewer,
-      enableWakelock: () async {},
-      disableWakelock: () async {},
-    );
+    wakelock = _FakeWakelock();
+    controller = _makeController(api, control, viewer, wakelock);
   });
 
   tearDown(() async {
@@ -50,6 +46,7 @@ void main() {
     await _flush();
     expect(controller.hostVoiceState.phase, VoicePhase.off);
 
+    control.add(PresenceSnapshot('connected', _now, true, true));
     control.add(_voice(ActorRole.host, VoicePhase.live));
     await _flush();
     expect(controller.hostVoiceState.phase, VoicePhase.live);
@@ -185,9 +182,374 @@ void main() {
       expect(controller.voiceError, isNull);
     },
   );
+
+  test('stale deferred join cannot overwrite a replacement session', () async {
+    final oldJoin = Completer<JoinedRoom>();
+    final newJoin = Completer<JoinedRoom>();
+    api.joinGates.addAll([oldJoin, newJoin]);
+
+    final first = controller.join(_invite('old'));
+    await _flush();
+    await controller.leave();
+    final second = controller.join(_invite('new'));
+    await _flush();
+    newJoin.complete(_joined('new-token'));
+    await second;
+    control.add(
+      SessionAuthenticated('new-auth', _now, 'viewer', ActorRole.viewer),
+    );
+    oldJoin.completeError(const RoomApiException('ROOM_NOT_FOUND', 404));
+    await first;
+    await _flush();
+
+    expect(controller.phase, WatchPhase.watching);
+    expect(controller.errorMessage, isNull);
+    expect(control.connectTokens, ['new-token']);
+  });
+
+  test(
+    'stale TURN and initialize completions install no session side effects',
+    () async {
+      final oldTurn = Completer<List<IceServerConfig>>();
+      final newTurn = Completer<List<IceServerConfig>>();
+      api.turnGates.addAll([oldTurn, newTurn]);
+
+      final first = controller.join(_invite('old'));
+      await _flush();
+      await controller.leave();
+      final second = controller.join(_invite('new'));
+      await _flush();
+      newTurn.complete(const []);
+      await second;
+      oldTurn.complete(const []);
+      await first;
+
+      expect(viewer.initializeCalls, 1);
+      expect(control.connectTokens, ['viewer-token']);
+    },
+  );
+
+  test(
+    'stale initialize completion cannot connect or install callbacks',
+    () async {
+      final oldInitialize = Completer<void>();
+      final newInitialize = Completer<void>();
+      viewer.initializeGates.addAll([oldInitialize, newInitialize]);
+
+      final first = controller.join(_invite('old'));
+      await _flush();
+      await controller.leave();
+      final second = controller.join(_invite('new'));
+      await _flush();
+      newInitialize.complete();
+      await second;
+      oldInitialize.complete();
+      await first;
+
+      expect(control.connectTokens, ['viewer-token']);
+      expect(viewer.hasVoiceListeners, isTrue);
+    },
+  );
+
+  test('retry owns a fresh attempt and stale connect cannot fail it', () async {
+    final oldConnect = Completer<void>();
+    final retryConnect = Completer<void>();
+    control.connectGates.addAll([oldConnect, retryConnect]);
+
+    final first = controller.join(_invite('old'));
+    await _flush();
+    final retrying = controller.retry();
+    await _flush();
+    retryConnect.complete();
+    await retrying;
+    control.add(
+      SessionAuthenticated('retry-auth', _now, 'viewer', ActorRole.viewer),
+    );
+    oldConnect.completeError(StateError('stale connect'));
+    await first;
+    await _flush();
+
+    expect(controller.phase, WatchPhase.watching);
+    expect(controller.errorMessage, isNull);
+  });
+
+  test('room end invalidates an in-flight connect before its catch', () async {
+    final connect = Completer<void>();
+    control.connectGates.add(connect);
+    final joining = controller.join(_invite('old'));
+    await _flush();
+
+    control.add(RoomEnded('ended', _now, 'host-left'));
+    await _flush();
+    connect.completeError(StateError('stale connect'));
+    await joining;
+    await _flush();
+
+    expect(controller.phase, WatchPhase.ended);
+    expect(controller.errorMessage, isNull);
+  });
+
+  test(
+    'control failure invalidates attempt before connect completes',
+    () async {
+      final connect = Completer<void>();
+      control.connectGates.add(connect);
+      final joining = controller.join(_invite('old'));
+      await _flush();
+
+      control.addError(StateError('socket failed'));
+      await _flush();
+      connect.completeError(StateError('stale connect'));
+      await joining;
+      await _flush();
+
+      expect(controller.phase, WatchPhase.error);
+      expect(
+        controller.errorMessage,
+        'Kontrol bağlantısı kesildi. Yeniden deneyin.',
+      );
+    },
+  );
+
+  test(
+    'dispose invalidates a deferred join and suppresses its catch',
+    () async {
+      final joinGate = Completer<JoinedRoom>();
+      api.joinGates.add(joinGate);
+      final joining = controller.join(_invite('old'));
+      await _flush();
+
+      controller.dispose();
+      joinGate.completeError(const RoomApiException('ROOM_NOT_FOUND', 404));
+      await joining;
+      await _flush();
+
+      expect(control.connectTokens, isEmpty);
+      expect(wakelock.enableCalls, 0);
+      controller = _makeController(
+        api,
+        control = _FakeControlClient(),
+        viewer = _FakeViewer(),
+        wakelock = _FakeWakelock(),
+      );
+    },
+  );
+
+  test('stale connect failure cannot fail authenticated replacement', () async {
+    final oldConnect = Completer<void>();
+    final newConnect = Completer<void>();
+    control.connectGates.addAll([oldConnect, newConnect]);
+
+    final first = controller.join(_invite('old'));
+    await _flush();
+    await controller.leave();
+    final second = controller.join(_invite('new'));
+    await _flush();
+    newConnect.complete();
+    await second;
+    control.add(
+      SessionAuthenticated('new-auth', _now, 'viewer', ActorRole.viewer),
+    );
+    oldConnect.completeError(StateError('stale connect'));
+    await first;
+    await _flush();
+
+    expect(controller.phase, WatchPhase.watching);
+    expect(controller.errorMessage, isNull);
+  });
+
+  test(
+    'stale wakelock completion is disabled and cannot mutate replacement',
+    () async {
+      final oldWake = Completer<void>();
+      final newWake = Completer<void>();
+      wakelock.enableGates.addAll([oldWake, newWake]);
+
+      final first = controller.join(_invite('old'));
+      await _flush();
+      await controller.leave();
+      final second = controller.join(_invite('new'));
+      await _flush();
+      newWake.complete();
+      await second;
+      control.add(
+        SessionAuthenticated('new-auth', _now, 'viewer', ActorRole.viewer),
+      );
+      oldWake.complete();
+      await first;
+      await _flush();
+
+      expect(controller.phase, WatchPhase.watching);
+      expect(wakelock.disableCalls, greaterThanOrEqualTo(2));
+    },
+  );
+
+  test('old enable epoch cannot block or publish into a new session', () async {
+    final oldEnable = Completer<void>();
+    final newEnable = Completer<void>();
+    viewer.enableGates.addAll([oldEnable, newEnable]);
+    await _join(controller, control);
+    final staleAction = controller.enableMicrophone();
+    await _flush();
+
+    await controller.leave();
+    await _join(controller, control);
+    final currentAction = controller.enableMicrophone();
+    await _flush();
+    expect(viewer.enableCalls, 2);
+    newEnable.complete();
+    await currentAction;
+    oldEnable.complete();
+    await staleAction;
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+    expect(controller.voiceActionPending, isFalse);
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+  });
+
+  test('enable disable enable mute settles latest owned intent', () async {
+    final oldEnable = Completer<void>();
+    final newEnable = Completer<void>();
+    viewer.enableGates.addAll([oldEnable, newEnable]);
+    await _join(controller, control);
+
+    final first = controller.enableMicrophone();
+    await _flush();
+    await controller.disableMicrophone();
+    final second = controller.enableMicrophone();
+    await _flush();
+    oldEnable.complete();
+    await first;
+    newEnable.complete();
+    await second;
+    await controller.muteMicrophone();
+
+    expect(controller.localVoiceState.phase, VoicePhase.muted);
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: true, muted: true),
+    ]);
+  });
+
+  test('rapid mute disable unmute cannot publish a stale mute', () async {
+    final mute = Completer<void>();
+    viewer.muteGates.add(mute);
+    await _join(controller, control);
+    await controller.enableMicrophone();
+
+    final muting = controller.muteMicrophone();
+    await _flush();
+    await controller.disableMicrophone();
+    await controller.unmuteMicrophone();
+    mute.complete();
+    await muting;
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.off);
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: false, muted: false),
+    ]);
+  });
+
+  test(
+    'disconnect wins over deferred host apply and late events are ignored',
+    () async {
+      final liveApply = Completer<void>();
+      viewer.hostApplyGates.add(liveApply);
+      await _join(controller, control);
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      control.add(_voice(ActorRole.host, VoicePhase.live));
+      await _flush();
+
+      control.add(PresenceSnapshot('disconnected', _now, false, true));
+      control.add(_voice(ActorRole.host, VoicePhase.muted));
+      await _flush();
+      liveApply.complete();
+      await _flush();
+
+      expect(controller.hostVoiceState.phase, VoicePhase.off);
+      expect(viewer.appliedHostStates.last.phase, VoicePhase.off);
+      control.add(PresenceSnapshot('reconnected', _now, true, true));
+      await _flush();
+      expect(controller.hostVoiceState.phase, VoicePhase.off);
+    },
+  );
+
+  test('host voice apply failure is generic and never fatal', () async {
+    viewer.failHostApply = true;
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    control.add(_voice(ActorRole.host, VoicePhase.live));
+    await _flush();
+
+    expect(controller.phase, WatchPhase.watching);
+    expect(controller.voiceError, 'Ses kanalı kullanılamadı. Tekrar deneyin.');
+    expect(controller.errorMessage, isNull);
+  });
+
+  test('playback and chat remain intact while voice state changes', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    control.add(PlaybackStateEvent('playback', _now, _playback()));
+    control.add(
+      ChatMessage(
+        'chat-event',
+        _now,
+        messageId: 'message',
+        from: ActorRole.host,
+        text: 'Merhaba',
+        createdAt: _now,
+      ),
+    );
+    control.add(_voice(ActorRole.host, VoicePhase.live));
+    await controller.enableMicrophone();
+    await _flush();
+
+    expect(controller.playback?.revision, 7);
+    expect(controller.chat.single.text, 'Merhaba');
+    expect(controller.canControl, isTrue);
+    expect(controller.hostVoiceState.phase, VoicePhase.live);
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+  });
 }
 
 final _now = DateTime(2026, 12, 10);
+
+WatchController _makeController(
+  _FakeRoomApi api,
+  _FakeControlClient control,
+  _FakeViewer viewer,
+  _FakeWakelock wakelock,
+) => WatchController(
+  api: api,
+  control: control,
+  viewer: viewer,
+  enableWakelock: wakelock.enable,
+  disableWakelock: wakelock.disable,
+);
+
+InviteDetails _invite(String token) => InviteDetails(
+  backend: Uri.parse('https://example.test'),
+  roomId: '123e4567-e89b-42d3-a456-426614174000',
+  inviteToken: token,
+);
+
+JoinedRoom _joined(String token) => JoinedRoom(
+  roomId: '123e4567-e89b-42d3-a456-426614174000',
+  viewerToken: token,
+  actorId: 'viewer',
+);
+
+PlaybackState _playback() => PlaybackState(
+  revision: 7,
+  status: PlaybackStatus.playing,
+  sourceKind: SourceKind.chromeTab,
+  positionMs: 1000,
+  durationMs: 10000,
+  updatedAt: _now,
+);
 
 VoiceStateEvent _voice(ActorRole from, VoicePhase phase) => VoiceStateEvent(
   'voice-${phase.name}',
@@ -214,23 +576,32 @@ Future<void> _join(
 Future<void> _flush() => Future<void>.delayed(Duration.zero);
 
 class _FakeRoomApi extends RoomApi {
+  final List<Completer<JoinedRoom>> joinGates = [];
+  final List<Completer<List<IceServerConfig>>> turnGates = [];
+
   @override
   Future<JoinedRoom> join(
     Uri backend,
     String roomId,
     String inviteToken,
-  ) async => JoinedRoom(
-    roomId: roomId,
-    viewerToken: 'viewer-token',
-    actorId: 'viewer',
-  );
+  ) async {
+    if (joinGates.isNotEmpty) return joinGates.removeAt(0).future;
+    return JoinedRoom(
+      roomId: roomId,
+      viewerToken: 'viewer-token',
+      actorId: 'viewer',
+    );
+  }
 
   @override
   Future<List<IceServerConfig>> turnCredentials(
     Uri backend,
     String roomId,
     String viewerToken,
-  ) async => const [];
+  ) async {
+    if (turnGates.isNotEmpty) return turnGates.removeAt(0).future;
+    return const [];
+  }
 
   @override
   void close() {}
@@ -240,14 +611,20 @@ class _FakeControlClient extends ControlClient {
   final StreamController<ServerEvent> _events =
       StreamController<ServerEvent>.broadcast(sync: true);
   final List<({bool enabled, bool muted})> voiceSends = [];
+  final List<Completer<void>> connectGates = [];
+  final List<String> connectTokens = [];
 
   @override
   Stream<ServerEvent> get events => _events.stream;
 
   void add(ServerEvent event) => _events.add(event);
+  void addError(Object error) => _events.addError(error);
 
   @override
-  Future<void> connect(Uri socketUri, String token) async {}
+  Future<void> connect(Uri socketUri, String token) async {
+    connectTokens.add(token);
+    if (connectGates.isNotEmpty) await connectGates.removeAt(0).future;
+  }
 
   @override
   void sendVoiceState({required bool enabled, required bool muted}) {
@@ -274,9 +651,16 @@ class _FakeViewer extends WebRtcViewer {
   );
   final List<VoiceState> appliedHostStates = [];
   final List<double> volumeRequests = [];
+  final List<Completer<void>> initializeGates = [];
+  final List<Completer<void>> enableGates = [];
+  final List<Completer<void>> muteGates = [];
+  final List<Completer<void>> hostApplyGates = [];
   VoicePhase enableResult = VoicePhase.live;
   Completer<void>? enableGate;
   int enableCalls = 0;
+  int initializeCalls = 0;
+  int _mediaGeneration = 0;
+  bool failHostApply = false;
 
   bool get hasVoiceListeners =>
       _local.hasListener ||
@@ -294,13 +678,22 @@ class _FakeViewer extends WebRtcViewer {
   Stream<void> get stateFailures => _failures.stream;
 
   @override
-  Future<void> initialize(List<IceServerConfig> turnServers) async {}
+  Future<void> initialize(List<IceServerConfig> turnServers) async {
+    initializeCalls += 1;
+    if (initializeGates.isNotEmpty) await initializeGates.removeAt(0).future;
+  }
 
   @override
   Future<void> enableMicrophone() async {
     enableCalls += 1;
+    final generation = _mediaGeneration;
     _local.add(const VoiceState(phase: VoicePhase.requesting));
-    await enableGate?.future;
+    if (enableGates.isNotEmpty) {
+      await enableGates.removeAt(0).future;
+    } else {
+      await enableGate?.future;
+    }
+    if (generation != _mediaGeneration) return;
     _local.add(VoiceState(phase: enableResult));
     if (enableResult == VoicePhase.denied ||
         enableResult == VoicePhase.unavailable) {
@@ -310,17 +703,23 @@ class _FakeViewer extends WebRtcViewer {
 
   @override
   Future<void> setMicrophoneMuted(bool muted) async {
+    final generation = _mediaGeneration;
+    if (muteGates.isNotEmpty) await muteGates.removeAt(0).future;
+    if (generation != _mediaGeneration) return;
     _local.add(VoiceState(phase: muted ? VoicePhase.muted : VoicePhase.live));
   }
 
   @override
   Future<void> disableMicrophone() async {
+    _mediaGeneration += 1;
     _local.add(const VoiceState.initial());
   }
 
   @override
   Future<void> applyHostVoiceState(VoiceState state) async {
     appliedHostStates.add(state);
+    if (hostApplyGates.isNotEmpty) await hostApplyGates.removeAt(0).future;
+    if (failHostApply) throw StateError('host voice failed');
     _host.add(state);
   }
 
@@ -335,7 +734,9 @@ class _FakeViewer extends WebRtcViewer {
   void emitFailure() => _failures.add(null);
 
   @override
-  Future<void> resetSession() async {}
+  Future<void> resetSession() async {
+    _mediaGeneration += 1;
+  }
 
   @override
   Future<void> dispose() async {
@@ -345,5 +746,20 @@ class _FakeViewer extends WebRtcViewer {
       _volumes.close(),
       _failures.close(),
     ]);
+  }
+}
+
+class _FakeWakelock {
+  final List<Completer<void>> enableGates = [];
+  int enableCalls = 0;
+  int disableCalls = 0;
+
+  Future<void> enable() async {
+    enableCalls += 1;
+    if (enableGates.isNotEmpty) await enableGates.removeAt(0).future;
+  }
+
+  Future<void> disable() async {
+    disableCalls += 1;
   }
 }
