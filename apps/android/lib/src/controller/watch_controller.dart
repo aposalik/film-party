@@ -274,10 +274,16 @@ class WatchController extends ChangeNotifier {
           _notify();
         case PresenceSnapshot():
           if (!_isCurrentAttempt(attempt)) return;
+          final wasHostConnected = hostConnected;
           hostConnected = event.hostConnected;
           if (event.hostConnected) {
+            if (!wasHostConnected) {
+              _lastPublishedVoice = null;
+              _publishVoiceState(_localVoiceState, attempt);
+            }
             _notify();
           } else {
+            _lastPublishedVoice = null;
             await _setHostVoiceState(
               const VoiceState.initial(),
               attempt,
@@ -308,6 +314,16 @@ class WatchController extends ChangeNotifier {
           _notify();
         case ProtocolErrorEvent():
           if (!_isCurrentAttempt(attempt)) return;
+          if (event.code == 'PEER_UNAVAILABLE') {
+            hostConnected = false;
+            _lastPublishedVoice = null;
+            await _setHostVoiceState(
+              const VoiceState.initial(),
+              attempt,
+              revision: ++_hostVoiceRevision,
+            );
+            if (!_isCurrentAttempt(attempt)) return;
+          }
           if (event.currentState != null) {
             playback = reducePlayback(playback, event.currentState!);
           }
@@ -644,17 +660,10 @@ class WatchController extends ChangeNotifier {
     final wakelockReconcile = _setDesiredWakelockOwner(null);
 
     final published = _lastPublishedVoice;
-    if (_authenticated && published?.enabled == true) {
-      try {
-        _control.sendVoiceState(enabled: false, muted: false);
-      } catch (_) {
-        // The control socket may already be unavailable.
-      }
-    }
+    final shouldPublishOff =
+        attempt != null && _authenticated && published?.enabled == true;
     _authenticated = false;
-    _lastPublishedVoice = null;
     ++_hostVoiceRevision;
-    _resetVoiceState();
     hostConnected = false;
     viewer.onLocalIce = null;
 
@@ -700,6 +709,14 @@ class WatchController extends ChangeNotifier {
       await runStep(() => hostVolumeSubscription?.cancel());
       await runStep(() => voiceFailureSubscription?.cancel());
       await runStep(viewer.resetSession);
+      if (shouldPublishOff) {
+        await runStep(
+          () => _control.sendVoiceState(enabled: false, muted: false),
+        );
+      }
+      _lastPublishedVoice = null;
+      _resetVoiceState();
+      _notify();
       await runStep(_control.close);
       await runStep(() => wakelockReconcile);
 

@@ -17,11 +17,13 @@ void main() {
   late _FakeViewer viewer;
   late _FakeWakelock wakelock;
   late WatchController controller;
+  late List<String> cleanupOrder;
 
   setUp(() {
     api = _FakeRoomApi();
-    control = _FakeControlClient();
-    viewer = _FakeViewer();
+    cleanupOrder = [];
+    control = _FakeControlClient(cleanupOrder);
+    viewer = _FakeViewer(cleanupOrder);
     wakelock = _FakeWakelock();
     controller = _makeController(api, control, viewer, wakelock);
   });
@@ -74,6 +76,81 @@ void main() {
       (enabled: false, muted: false),
     ]);
     expect(controller.localVoiceState.phase, VoicePhase.off);
+  });
+
+  test('live microphone republishes once after host reconnect', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    await controller.enableMicrophone();
+
+    control.add(PresenceSnapshot('disconnected', _now, false, true));
+    control.add(PresenceSnapshot('reconnected', _now, true, true));
+    control.add(PresenceSnapshot('still-connected', _now, true, true));
+    await _flush();
+
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: true, muted: false),
+    ]);
+  });
+
+  test('muted microphone republishes once after host reconnect', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    await controller.enableMicrophone();
+    await controller.muteMicrophone();
+
+    control.add(PresenceSnapshot('disconnected', _now, false, true));
+    control.add(PresenceSnapshot('reconnected', _now, true, true));
+    await _flush();
+
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: true, muted: true),
+      (enabled: true, muted: true),
+    ]);
+  });
+
+  test(
+    'peer unavailable invalidates voice publication until reconnect',
+    () async {
+      await _join(controller, control);
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      await controller.enableMicrophone();
+
+      control.add(
+        ProtocolErrorEvent(
+          'peer-unavailable',
+          _now,
+          code: 'PEER_UNAVAILABLE',
+          message: 'host unavailable',
+        ),
+      );
+      control.add(PresenceSnapshot('reconnected', _now, true, true));
+      await _flush();
+
+      expect(control.voiceSends, [
+        (enabled: true, muted: false),
+        (enabled: true, muted: false),
+      ]);
+    },
+  );
+
+  test('stale session reconnect cannot republish microphone state', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    await controller.enableMicrophone();
+    final reset = Completer<void>();
+    viewer.resetGates.add(reset);
+
+    final leaving = controller.leave();
+    await _flush();
+    control.add(PresenceSnapshot('stale-reconnect', _now, true, true));
+    await _flush();
+
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+    reset.complete();
+    await leaving;
   });
 
   test('denial is local, generic, retryable and not a watch error', () async {
@@ -303,6 +380,95 @@ void main() {
       expect(controller.voiceError, isNull);
     },
   );
+
+  test('leave keeps privacy state until media reset settles', () async {
+    await _join(controller, control);
+    await controller.enableMicrophone();
+    final reset = Completer<void>();
+    viewer.resetGates.add(reset);
+    cleanupOrder.clear();
+
+    final leaving = controller.leave();
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+    expect(cleanupOrder, ['viewer.reset:start']);
+
+    reset.complete();
+    await leaving;
+
+    expect(controller.localVoiceState.phase, VoicePhase.off);
+    expect(control.voiceSends, [
+      (enabled: true, muted: false),
+      (enabled: false, muted: false),
+    ]);
+    expect(cleanupOrder, [
+      'viewer.reset:start',
+      'viewer.reset:settled',
+      'voice:off',
+      'control.close',
+    ]);
+  });
+
+  test('room end keeps privacy state until media reset settles', () async {
+    await _join(controller, control);
+    await controller.enableMicrophone();
+    final reset = Completer<void>();
+    viewer.resetGates.add(reset);
+    cleanupOrder.clear();
+
+    control.add(RoomEnded('ended', _now, 'host-left'));
+    await _flush();
+
+    expect(controller.phase, WatchPhase.ended);
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+    expect(cleanupOrder, ['viewer.reset:start']);
+
+    reset.complete();
+    await _flush();
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.off);
+    expect(control.voiceSends.last, (enabled: false, muted: false));
+    expect(cleanupOrder, [
+      'viewer.reset:start',
+      'viewer.reset:settled',
+      'voice:off',
+      'control.close',
+    ]);
+  });
+
+  test('retry waits for privacy cleanup before replacement connect', () async {
+    await _join(controller, control);
+    await controller.enableMicrophone();
+    final reset = Completer<void>();
+    viewer.resetGates.add(reset);
+    cleanupOrder.clear();
+    final connectsBeforeRetry = control.connectTokens.length;
+
+    final retrying = controller.retry();
+    await _flush();
+
+    expect(controller.localVoiceState.phase, VoicePhase.live);
+    expect(control.voiceSends, [(enabled: true, muted: false)]);
+    expect(control.connectTokens, hasLength(connectsBeforeRetry));
+    expect(cleanupOrder, ['viewer.reset:start']);
+
+    reset.complete();
+    await retrying;
+
+    expect(controller.localVoiceState.phase, VoicePhase.off);
+    expect(control.connectTokens, hasLength(connectsBeforeRetry + 1));
+    expect(control.voiceSends.last, (enabled: false, muted: false));
+    expect(cleanupOrder.take(4), [
+      'viewer.reset:start',
+      'viewer.reset:settled',
+      'voice:off',
+      'control.close',
+    ]);
+  });
 
   test('deferred wakelock disable reconciles to replacement owner', () async {
     await _join(controller, control);
@@ -867,6 +1033,10 @@ class _FakeRoomApi extends RoomApi {
 }
 
 class _FakeControlClient extends ControlClient {
+  _FakeControlClient([List<String>? lifecycle])
+    : lifecycle = lifecycle ?? <String>[];
+
+  final List<String> lifecycle;
   final StreamController<ServerEvent> _events =
       StreamController<ServerEvent>.broadcast(sync: true);
   final List<({bool enabled, bool muted})> voiceSends = [];
@@ -898,11 +1068,13 @@ class _FakeControlClient extends ControlClient {
   @override
   void sendVoiceState({required bool enabled, required bool muted}) {
     voiceSends.add((enabled: enabled, muted: muted));
+    if (!enabled) lifecycle.add('voice:off');
   }
 
   @override
   Future<void> close() async {
     closeCalls += 1;
+    lifecycle.add('control.close');
     if (failClose) throw StateError('raw close failure');
   }
 
@@ -915,6 +1087,9 @@ class _FakeControlClient extends ControlClient {
 }
 
 class _FakeViewer extends WebRtcViewer {
+  _FakeViewer([List<String>? lifecycle]) : lifecycle = lifecycle ?? <String>[];
+
+  final List<String> lifecycle;
   final StreamController<String> _connections = StreamController.broadcast(
     sync: true,
   );
@@ -938,6 +1113,7 @@ class _FakeViewer extends WebRtcViewer {
   final List<Completer<void>> hostApplyGates = [];
   final List<Completer<void>> disableGates = [];
   final List<Completer<void>> volumeGates = [];
+  final List<Completer<void>> resetGates = [];
   VoicePhase enableResult = VoicePhase.live;
   Completer<void>? enableGate;
   int enableCalls = 0;
@@ -1075,7 +1251,10 @@ class _FakeViewer extends WebRtcViewer {
   @override
   Future<void> resetSession() async {
     resetCalls += 1;
+    lifecycle.add('viewer.reset:start');
+    if (resetGates.isNotEmpty) await resetGates.removeAt(0).future;
     _mediaGeneration += 1;
+    lifecycle.add('viewer.reset:settled');
     if (failReset) throw StateError('raw reset failure');
   }
 
