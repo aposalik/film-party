@@ -10,6 +10,7 @@ import 'package:watch_together/src/network/control_client.dart';
 import 'package:watch_together/src/network/room_api.dart';
 import 'package:watch_together/src/protocol/protocol.dart';
 import 'package:watch_together/src/ui/join_screen.dart';
+import 'package:watch_together/src/ui/voice_controls.dart';
 import 'package:watch_together/src/ui/watch_screen.dart';
 import 'package:watch_together/src/webrtc/webrtc_viewer.dart';
 
@@ -166,9 +167,99 @@ void main() {
     await harness.dispose(tester);
   });
 
+  testWidgets('public voice controls expose host availability and semantics', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final harness = await _VoiceHarness.create();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: harness.controller,
+            builder: (_, _) => VoiceControls(controller: harness.controller),
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.bySemanticsLabel('Mikrofonu aç. Mikrofon Kapalı'),
+      findsOneWidget,
+    );
+    expect(find.bySemanticsLabel('Sunucu sesini sessize al'), findsOneWidget);
+    expect(find.bySemanticsLabel('Sunucu ses düzeyi'), findsOneWidget);
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).onChanged,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const Key('hostVoiceMuteButton')))
+          .onPressed,
+      isNull,
+    );
+
+    harness.control.add(
+      PlaybackStateEvent(
+        'paused',
+        _testNow,
+        PlaybackState(
+          revision: 3,
+          status: PlaybackStatus.paused,
+          sourceKind: SourceKind.chromeTab,
+          positionMs: 1000,
+          durationMs: 10000,
+          updatedAt: _testNow,
+        ),
+      ),
+    );
+    harness.control.add(
+      VoiceStateEvent(
+        'host-live',
+        _testNow,
+        from: ActorRole.host,
+        state: const VoiceState(phase: VoicePhase.live),
+      ),
+    );
+    await tester.pump();
+
+    expect(
+      tester.widget<Slider>(find.byKey(const Key('hostVoiceVolume'))).onChanged,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const Key('hostVoiceMuteButton')))
+          .onPressed,
+      isNotNull,
+    );
+    await tester.tap(find.byKey(const Key('hostVoiceMuteButton')));
+    await tester.pump();
+    expect(find.text('Yerelde sessiz'), findsOneWidget);
+    expect(find.bySemanticsLabel('Sunucu sesini aç'), findsOneWidget);
+
+    harness.control.add(
+      VoiceStateEvent(
+        'host-muted',
+        _testNow,
+        from: ActorRole.host,
+        state: const VoiceState(phase: VoicePhase.muted),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Sessiz'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await harness.dispose(tester);
+    semantics.dispose();
+  });
+
   testWidgets('requesting voice disables actions without landscape overflow', (
     tester,
   ) async {
+    final semantics = tester.ensureSemantics();
     await tester.binding.setSurfaceSize(const Size(800, 360));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final harness = await _VoiceHarness.create();
@@ -184,6 +275,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('İzin bekleniyor'), findsWidgets);
+    expect(find.bySemanticsLabel('Mikrofon izni bekleniyor'), findsOneWidget);
     final micButton = tester.widget<FilledButton>(
       find.byKey(const Key('voiceMicButton')),
     );
@@ -197,6 +289,7 @@ void main() {
     expect(find.text('Açık'), findsWidgets);
     expect(tester.takeException(), isNull);
     await harness.dispose(tester);
+    semantics.dispose();
   });
 
   testWidgets('fullscreen mic privacy indicator survives hidden overlay', (

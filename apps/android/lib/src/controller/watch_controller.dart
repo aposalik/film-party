@@ -47,7 +47,10 @@ class WatchController extends ChangeNotifier {
   String? _roomId;
   String? _viewerToken;
   _SessionAttempt? _attempt;
-  _SessionAttempt? _wakelockOwner;
+  _SessionAttempt? _desiredWakelockOwner;
+  _SessionAttempt? _actualWakelockOwner;
+  Future<void> _wakelockTail = Future<void>.value();
+  bool _wakelockEnabled = false;
   Future<void> _cleanupTail = Future<void>.value();
   int _nextAttemptId = 0;
   int _cleanupRevision = 0;
@@ -56,9 +59,11 @@ class WatchController extends ChangeNotifier {
   bool _authenticated = false;
   ({bool enabled, bool muted})? _lastPublishedVoice;
   VoiceState _localVoiceState = const VoiceState.initial();
+  VoiceState _remoteHostVoiceState = const VoiceState.initial();
   VoiceState _hostVoiceState = const VoiceState.initial();
   VoiceState _expectedHostVoiceState = const VoiceState.initial();
   double _selectedHostVoiceVolume = 1.0;
+  bool hostVoiceLocallyMuted = false;
 
   WatchPhase phase = WatchPhase.idle;
   String? errorMessage;
@@ -72,8 +77,15 @@ class WatchController extends ChangeNotifier {
   String? voiceError;
 
   VoiceState get localVoiceState => _localVoiceState;
+  VoiceState get remoteHostVoiceState => _remoteHostVoiceState;
   VoiceState get hostVoiceState => _hostVoiceState;
   double get selectedHostVoiceVolume => _selectedHostVoiceVolume;
+
+  bool get canControlHostVoice =>
+      _attempt != null &&
+      _authenticated &&
+      phase == WatchPhase.watching &&
+      _remoteHostVoiceState.enabled;
 
   bool get canControl =>
       phase == WatchPhase.watching && hostConnected && playback != null;
@@ -155,25 +167,8 @@ class WatchController extends ChangeNotifier {
     await _control.connect(RoomApi.socketUri(backend, roomId), token);
     if (!_isCurrentAttempt(attempt)) return;
     debugPrint('WatchTogether: control socket connected');
-    await _enableWakelock();
-    if (!_isCurrentAttempt(attempt)) {
-      final replacement = _wakelockOwner;
-      try {
-        await _disableWakelock();
-        if (replacement != null && _isCurrentAttempt(replacement)) {
-          await _enableWakelock();
-          if (_isCurrentAttempt(replacement)) {
-            _wakelockOwner = replacement;
-          } else {
-            await _disableWakelock();
-          }
-        }
-      } catch (_) {
-        // A stale attempt must not retain the platform wakelock.
-      }
-      return;
-    }
-    _wakelockOwner = attempt;
+    await _setDesiredWakelockOwner(attempt);
+    if (!_isCurrentAttempt(attempt)) return;
     debugPrint('WatchTogether: wakelock enabled');
   }
 
@@ -196,8 +191,18 @@ class WatchController extends ChangeNotifier {
       (state) => _handleLocalVoiceState(state, attempt),
     );
     _hostVoiceSubscription = viewer.hostVoiceStates.listen((state) {
-      if (!_isCurrentAttempt(attempt) || !hostConnected) return;
-      if (state.phase != _expectedHostVoiceState.phase) return;
+      if (!_isCurrentAttempt(attempt)) return;
+      if (state.phase == VoicePhase.unavailable) {
+        _remoteHostVoiceState = state;
+        _expectedHostVoiceState = state;
+        _hostVoiceState = state;
+        ++_hostVoiceRevision;
+        _notify();
+        return;
+      }
+      if (!hostConnected || state.phase != _expectedHostVoiceState.phase) {
+        return;
+      }
       _hostVoiceState = state;
       _notify();
     });
@@ -323,6 +328,23 @@ class WatchController extends ChangeNotifier {
     required int revision,
   }) async {
     if (!_isCurrentAttempt(attempt) || revision != _hostVoiceRevision) return;
+    _remoteHostVoiceState = state;
+    await _applyEffectiveHostVoiceState(attempt, revision);
+  }
+
+  Future<void> toggleHostVoiceMuted() async {
+    final attempt = _activeVoiceAttempt();
+    if (attempt == null || !canControlHostVoice) return;
+    hostVoiceLocallyMuted = !hostVoiceLocallyMuted;
+    await _applyEffectiveHostVoiceState(attempt, ++_hostVoiceRevision);
+  }
+
+  Future<void> _applyEffectiveHostVoiceState(
+    _SessionAttempt attempt,
+    int revision,
+  ) async {
+    if (!_isCurrentAttempt(attempt) || revision != _hostVoiceRevision) return;
+    final state = _effectiveHostVoiceState();
     _expectedHostVoiceState = state;
     _hostVoiceState = state;
     _notify();
@@ -333,9 +355,15 @@ class WatchController extends ChangeNotifier {
         voiceError = 'Ses kanalı kullanılamadı. Tekrar deneyin.';
         _notify();
       }
-      return;
     }
-    if (!_isCurrentAttempt(attempt) || revision != _hostVoiceRevision) return;
+  }
+
+  VoiceState _effectiveHostVoiceState() {
+    final remote = _remoteHostVoiceState;
+    if (remote.phase == VoicePhase.live && hostVoiceLocallyMuted) {
+      return const VoiceState(phase: VoicePhase.muted);
+    }
+    return remote;
   }
 
   Future<void> enableMicrophone() {
@@ -452,7 +480,7 @@ class WatchController extends ChangeNotifier {
 
   Future<void> setHostVoiceVolume(num volume) async {
     final attempt = _activeVoiceAttempt();
-    if (attempt == null) return;
+    if (attempt == null || !canControlHostVoice) return;
     _selectedHostVoiceVolume = clampVoiceVolume(volume);
     _notify();
     try {
@@ -589,7 +617,7 @@ class WatchController extends ChangeNotifier {
     final attempt = _attempt;
     attempt?.voiceEpoch.valid = false;
     _attempt = null;
-    _wakelockOwner = null;
+    final wakelockReconcile = _setDesiredWakelockOwner(null);
 
     final published = _lastPublishedVoice;
     if (_authenticated && published?.enabled == true) {
@@ -638,13 +666,50 @@ class WatchController extends ChangeNotifier {
       await viewer.resetSession();
       await _control.close();
       try {
-        await _disableWakelock();
+        await wakelockReconcile;
       } catch (_) {
         // Platform may already be detached during shutdown.
       }
     });
     _cleanupTail = operation.then<void>((_) {}, onError: (_) {});
     return _CleanupOperation(revision, operation);
+  }
+
+  Future<void> _setDesiredWakelockOwner(_SessionAttempt? owner) {
+    _desiredWakelockOwner = owner;
+    final operation = _wakelockTail.then((_) => _reconcileWakelock());
+    _wakelockTail = operation.then<void>((_) {}, onError: (_) {});
+    return operation;
+  }
+
+  Future<void> _reconcileWakelock() async {
+    while (true) {
+      final desired = _desiredWakelockOwner;
+      if (desired == null) {
+        if (!_wakelockEnabled) {
+          _actualWakelockOwner = null;
+          return;
+        }
+        await _disableWakelock();
+        _wakelockEnabled = false;
+        _actualWakelockOwner = null;
+        continue;
+      }
+
+      if (_wakelockEnabled && identical(_actualWakelockOwner, desired)) {
+        return;
+      }
+      if (_wakelockEnabled) {
+        await _disableWakelock();
+        _wakelockEnabled = false;
+        _actualWakelockOwner = null;
+        continue;
+      }
+
+      await _enableWakelock();
+      _wakelockEnabled = true;
+      _actualWakelockOwner = desired;
+    }
   }
 
   _SessionAttempt _createAttempt() {
@@ -661,9 +726,11 @@ class WatchController extends ChangeNotifier {
 
   void _resetVoiceState() {
     _localVoiceState = const VoiceState.initial();
+    _remoteHostVoiceState = const VoiceState.initial();
     _hostVoiceState = const VoiceState.initial();
     _expectedHostVoiceState = const VoiceState.initial();
     _selectedHostVoiceVolume = 1.0;
+    hostVoiceLocallyMuted = false;
     voiceActionPending = false;
     voiceError = null;
   }

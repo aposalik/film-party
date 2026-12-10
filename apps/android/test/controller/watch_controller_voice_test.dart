@@ -146,10 +146,81 @@ void main() {
     },
   );
 
+  test('local host mute is viewer-only and preserves remote truth', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    control.add(_voice(ActorRole.host, VoicePhase.live));
+    await _flush();
+
+    await controller.toggleHostVoiceMuted();
+    expect(controller.hostVoiceLocallyMuted, isTrue);
+    expect(controller.hostVoiceState.phase, VoicePhase.muted);
+    expect(viewer.appliedHostStates.last.phase, VoicePhase.muted);
+    expect(control.voiceSends, isEmpty);
+
+    await controller.toggleHostVoiceMuted();
+    expect(controller.hostVoiceLocallyMuted, isFalse);
+    expect(controller.hostVoiceState.phase, VoicePhase.live);
+    expect(control.voiceSends, isEmpty);
+  });
+
+  test(
+    'remote host off disables controls and preserves selected volume',
+    () async {
+      await _join(controller, control);
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      control.add(_voice(ActorRole.host, VoicePhase.live));
+      await _flush();
+      await controller.setHostVoiceVolume(.4);
+      expect(controller.canControlHostVoice, isTrue);
+
+      viewer.emitHost(VoicePhase.unavailable);
+      await _flush();
+      expect(controller.canControlHostVoice, isFalse);
+      expect(controller.hostVoiceState.phase, VoicePhase.unavailable);
+
+      control.add(_voice(ActorRole.host, VoicePhase.off));
+      await _flush();
+      expect(controller.canControlHostVoice, isFalse);
+      expect(controller.hostVoiceState.phase, VoicePhase.off);
+      expect(controller.selectedHostVoiceVolume, .4);
+      await controller.setHostVoiceVolume(.9);
+      expect(controller.selectedHostVoiceVolume, .4);
+    },
+  );
+
+  test('paused playback does not disable host voice controls', () async {
+    await _join(controller, control);
+    control.add(PresenceSnapshot('connected', _now, true, true));
+    control.add(
+      PlaybackStateEvent(
+        'paused',
+        _now,
+        PlaybackState(
+          revision: 8,
+          status: PlaybackStatus.paused,
+          sourceKind: SourceKind.chromeTab,
+          positionMs: 2000,
+          durationMs: 10000,
+          updatedAt: _now,
+        ),
+      ),
+    );
+    control.add(_voice(ActorRole.host, VoicePhase.live));
+    await _flush();
+
+    expect(controller.canControlHostVoice, isTrue);
+    await controller.toggleHostVoiceMuted();
+    expect(controller.hostVoiceState.phase, VoicePhase.muted);
+  });
+
   test(
     'host volume clamps, keeps latest value and sends no protocol event',
     () async {
       await _join(controller, control);
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      control.add(_voice(ActorRole.host, VoicePhase.live));
+      await _flush();
 
       await Future.wait([
         controller.setHostVoiceVolume(-1),
@@ -168,7 +239,10 @@ void main() {
     () async {
       await _join(controller, control);
       await controller.enableMicrophone();
-      control.add(_voice(ActorRole.host, VoicePhase.muted));
+      control.add(PresenceSnapshot('connected', _now, true, true));
+      control.add(_voice(ActorRole.host, VoicePhase.live));
+      await _flush();
+      await controller.toggleHostVoiceMuted();
       await controller.setHostVoiceVolume(.4);
       viewer.emitFailure();
       await _flush();
@@ -178,10 +252,39 @@ void main() {
       expect(controller.localVoiceState.phase, VoicePhase.off);
       expect(controller.hostVoiceState.phase, VoicePhase.off);
       expect(controller.selectedHostVoiceVolume, 1.0);
+      expect(controller.hostVoiceLocallyMuted, isFalse);
       expect(controller.voiceActionPending, isFalse);
       expect(controller.voiceError, isNull);
     },
   );
+
+  test('deferred wakelock disable reconciles to replacement owner', () async {
+    await _join(controller, control);
+    expect(wakelock.enabled, isTrue);
+    final disable = Completer<void>();
+    wakelock.disableGates.add(disable);
+
+    final leaving = controller.leave();
+    final replacement = controller.join(_invite('replacement'));
+    await _flush();
+    disable.complete();
+    await leaving;
+    await replacement;
+
+    expect(wakelock.enabled, isTrue);
+    expect(wakelock.enableCalls, 2);
+  });
+
+  test('leave disables wakelock and repeated cleanup is idempotent', () async {
+    await _join(controller, control);
+    expect(wakelock.enabled, isTrue);
+
+    await controller.leave();
+    await controller.leave();
+
+    expect(wakelock.enabled, isFalse);
+    expect(wakelock.disableCalls, 1);
+  });
 
   test('stale deferred join cannot overwrite a replacement session', () async {
     final oldJoin = Completer<JoinedRoom>();
@@ -362,25 +465,26 @@ void main() {
     'stale wakelock completion is disabled and cannot mutate replacement',
     () async {
       final oldWake = Completer<void>();
-      final newWake = Completer<void>();
-      wakelock.enableGates.addAll([oldWake, newWake]);
+      wakelock.enableGates.add(oldWake);
 
       final first = controller.join(_invite('old'));
       await _flush();
-      await controller.leave();
+      final leaving = controller.leave();
       final second = controller.join(_invite('new'));
       await _flush();
-      newWake.complete();
+      oldWake.complete();
+      await leaving;
+      await first;
       await second;
       control.add(
         SessionAuthenticated('new-auth', _now, 'viewer', ActorRole.viewer),
       );
-      oldWake.complete();
-      await first;
       await _flush();
 
       expect(controller.phase, WatchPhase.watching);
-      expect(wakelock.disableCalls, greaterThanOrEqualTo(2));
+      expect(wakelock.enabled, isTrue);
+      expect(wakelock.disableCalls, 1);
+      expect(wakelock.enableCalls, 2);
     },
   );
 
@@ -731,6 +835,7 @@ class _FakeViewer extends WebRtcViewer {
   }
 
   void emitLocal(VoicePhase phase) => _local.add(VoiceState(phase: phase));
+  void emitHost(VoicePhase phase) => _host.add(VoiceState(phase: phase));
   void emitFailure() => _failures.add(null);
 
   @override
@@ -751,15 +856,20 @@ class _FakeViewer extends WebRtcViewer {
 
 class _FakeWakelock {
   final List<Completer<void>> enableGates = [];
+  final List<Completer<void>> disableGates = [];
   int enableCalls = 0;
   int disableCalls = 0;
+  bool enabled = false;
 
   Future<void> enable() async {
     enableCalls += 1;
     if (enableGates.isNotEmpty) await enableGates.removeAt(0).future;
+    enabled = true;
   }
 
   Future<void> disable() async {
     disableCalls += 1;
+    if (disableGates.isNotEmpty) await disableGates.removeAt(0).future;
+    enabled = false;
   }
 }
