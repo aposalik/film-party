@@ -85,7 +85,7 @@ Bu tablo yalnız statik/otomatik doğrulamayı kaydeder; direct ICE veya forced 
 | `npm test` | PASS | 18 test dosyası, 235 test |
 | `npm run typecheck` | PASS | 4 workspace |
 | `npm run build` | PASS | 4 workspace |
-| Android `flutter test` | PASS | 133 test; proxy env yalnız local runner sürecinden çıkarıldı |
+| Android `flutter test` | PASS | 134 test; proxy env yalnız local runner sürecinden çıkarıldı |
 | Android `flutter analyze --no-pub` | PASS | 0 issue |
 | Dart format check | PASS | 25 dosya, 0 değişiklik |
 | `git diff --check` | PASS | whitespace hatası yok |
