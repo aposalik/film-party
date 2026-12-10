@@ -147,6 +147,105 @@ export async function applyRemoteAnswerWithRecovery(
   }
 }
 
+export async function applyRemoteAnswerAndIce(
+  peer: {
+    setRemoteDescription(description: RTCSessionDescriptionInit): Promise<unknown>;
+    addIceCandidate(candidate: RTCIceCandidateInit): Promise<unknown>;
+  },
+  answer: RTCSessionDescriptionInit,
+  queuedIce: RTCIceCandidateInit[],
+  isCurrent: () => boolean,
+  markComplete: () => void,
+): Promise<boolean> {
+  if (!isCurrent()) return false;
+  await peer.setRemoteDescription(answer);
+  if (!isCurrent()) return false;
+  for (const candidate of queuedIce) {
+    await peer.addIceCandidate(candidate);
+    if (!isCurrent()) return false;
+  }
+  markComplete();
+  return true;
+}
+
+export async function recoverPeerUnavailable(
+  isCurrent: () => boolean,
+  signalingState: RTCSignalingState,
+  clearNegotiating: () => void,
+  replacePeer: () => Promise<boolean>,
+  scheduleRetry: () => void,
+): Promise<boolean> {
+  if (!isCurrent()) return false;
+  clearNegotiating();
+  if (signalingState === 'have-local-offer') {
+    if (!(await replacePeer())) return false;
+  }
+  scheduleRetry();
+  return true;
+}
+
+export interface PartialSessionResources {
+  stream?: MediaStream;
+  audioContext?: AudioContext | null;
+  peer?: RTCPeerConnection;
+  voiceSession?: { dispose(): Promise<void> };
+  socket?: WebSocket;
+}
+
+export function cleanupPartialSessionResources(
+  resources: PartialSessionResources,
+  scheduler: TimeoutScheduler = DEFAULT_TIMEOUT_SCHEDULER,
+): Promise<void> {
+  return shutdownSessionResources(
+    {
+      disposeVoice: () => resources.voiceSession?.dispose() ?? Promise.resolve(),
+      stopMovieTracks: () => {
+        for (const track of resources.stream?.getTracks() ?? []) track.stop();
+      },
+      closeSocket: () => {
+        if (resources.socket?.readyState === 0 || resources.socket?.readyState === 1) {
+          resources.socket.close(1000, 'Startup failed');
+        }
+      },
+      closePeer: () => resources.peer?.close(),
+      closeAudio: () => resources.audioContext?.close() ?? Promise.resolve(),
+    },
+    scheduler,
+  );
+}
+
+export async function monitorCapturedAudio(
+  stream: MediaStream,
+  createContext: () => AudioContext,
+  reportFailure: () => void,
+): Promise<AudioContext | null> {
+  if (stream.getAudioTracks().length === 0) return null;
+  const context = createContext();
+  try {
+    context.createMediaStreamSource(stream).connect(context.destination);
+    await context.resume();
+    return context;
+  } catch (error) {
+    await context.close().catch(() => undefined);
+    reportFailure();
+    throw error;
+  }
+}
+
+export async function handleUnexpectedSocketClose(
+  isCurrent: () => boolean,
+  stopped: boolean,
+  notifyDisconnected: () => void,
+  notifyCaptureEnded: () => void,
+  stop: () => Promise<void>,
+): Promise<boolean> {
+  if (stopped || !isCurrent()) return false;
+  notifyDisconnected();
+  notifyCaptureEnded();
+  await stop();
+  return true;
+}
+
 export function resetVoiceAfterPeerReplacement(
   target: { localVoiceState: VoiceState },
   publish: (status: VoiceStatusMessage) => void,

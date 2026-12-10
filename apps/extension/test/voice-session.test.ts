@@ -236,7 +236,7 @@ describe('VoiceSession', () => {
     expect(statuses.at(-1)?.localPhase).toBe('live');
   });
 
-  it('disables the sender before stopping every local track', async () => {
+  it('stops every local track before waiting for sender detachment', async () => {
     const order: string[] = [];
     const audio = new FakeTrack('audio');
     const extra = new FakeTrack('video');
@@ -255,7 +255,7 @@ describe('VoiceSession', () => {
     await voice.disableHostMicrophone();
 
     expect(replaceTrack).toHaveBeenLastCalledWith(null);
-    expect(order).toEqual(['stop-extra', 'replace-null', 'stop-audio']);
+    expect(order).toEqual(['stop-extra', 'stop-audio', 'replace-null']);
     expect(states.at(-1)).toEqual({ enabled: false, muted: false });
     expect(statuses.at(-1)).toMatchObject({ localPhase: 'off' });
     expect(statuses.at(-1)).not.toHaveProperty('error');
@@ -443,13 +443,35 @@ describe('VoiceSession', () => {
       new FakeStream([remote]) as unknown as MediaStream,
     );
     await flush();
+    expect(contexts[0]!.gain.gain.value).toBe(0);
+    expect(contexts[0]!.source.connect).toHaveBeenCalledWith(contexts[0]!.gain);
     expect(contexts[0]!.context.resume).toHaveBeenCalledOnce();
     expect(statuses.at(-1)).toMatchObject({ remoteEnabled: false, remoteMuted: false });
 
     resume.resolve();
     await attaching;
 
+    expect(contexts[0]!.gain.gain.value).toBe(1);
     expect(statuses.at(-1)).toMatchObject({ remoteEnabled: true, remoteMuted: false });
+  });
+
+  it('sets remote gain to zero before connecting a running audio graph', async () => {
+    const observedGainAtConnect: number[] = [];
+    const fake = audioContextFake();
+    fake.source.connect.mockImplementation(() => {
+      observedGainAtConnect.push(fake.gain.gain.value);
+    });
+    const { voice } = setup({ createAudioContext: () => fake });
+    const remote = new FakeTrack('audio');
+    voice.applyRemoteState({ enabled: true, muted: false });
+
+    await voice.attachRemoteTrack(
+      remote as unknown as MediaStreamTrack,
+      new FakeStream([remote]) as unknown as MediaStream,
+    );
+
+    expect(observedGainAtConnect).toEqual([0]);
+    expect(fake.gain.gain.value).toBe(1);
   });
 
   it('clears a failed suspended context without publishing false live controls', async () => {
@@ -598,6 +620,61 @@ describe('VoiceSession', () => {
     expect(statuses.at(-1)?.localPhase).toBe('off');
   });
 
+  it('stops an active microphone immediately when sender clear never resolves', async () => {
+    const senderClear = deferred<void>();
+    const { voice, microphone } = setup({
+      replaceTrack: async (track) => {
+        if (track === null) await senderClear.promise;
+      },
+    });
+    await voice.enableHostMicrophone();
+
+    const disabling = voice.disableHostMicrophone();
+    await flush();
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    senderClear.resolve();
+    await disabling;
+  });
+
+  it('stops a late microphone immediately despite a pending cancelled sender clear', async () => {
+    const request = deferred<MediaStream>();
+    const senderClear = deferred<void>();
+    const getUserMedia = vi.fn(() => request.promise);
+    const { voice, microphone, stream } = setup({
+      getUserMedia,
+      replaceTrack: async (track) => {
+        if (track === null) await senderClear.promise;
+      },
+    });
+
+    const enabling = voice.enableHostMicrophone();
+    void voice.disableHostMicrophone();
+    request.resolve(stream as unknown as MediaStream);
+    await flush();
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    senderClear.resolve();
+    await enabling;
+  });
+
+  it('stops an active microphone immediately when dispose sender clear never resolves', async () => {
+    const senderClear = deferred<void>();
+    const { voice, microphone } = setup({
+      replaceTrack: async (track) => {
+        if (track === null) await senderClear.promise;
+      },
+    });
+    await voice.enableHostMicrophone();
+
+    const disposing = voice.dispose();
+    await flush();
+
+    expect(microphone.stop).toHaveBeenCalledOnce();
+    senderClear.resolve();
+    await disposing;
+  });
+
   it('keeps a re-enabled sender attached after stale attachment cleanup', async () => {
     const attachment = deferred<void>();
     const senderClear = deferred<void>();
@@ -625,7 +702,7 @@ describe('VoiceSession', () => {
 
     attachment.resolve();
     await flush();
-    expect(firstTrack.stop).not.toHaveBeenCalled();
+    expect(firstTrack.stop).toHaveBeenCalledOnce();
     senderClear.resolve();
     await Promise.all([firstEnable, disabling, secondEnable]);
 
@@ -667,7 +744,7 @@ describe('VoiceSession', () => {
     expect(states.at(-1)).toEqual({ enabled: true, muted: false });
   });
 
-  it('clears the sender before stopping a stream from cancelled attachment', async () => {
+  it('stops a stream from cancelled attachment without waiting for sender clear', async () => {
     const attachment = deferred<void>();
     const senderClear = deferred<void>();
     const microphone = new FakeTrack('audio');
@@ -687,7 +764,7 @@ describe('VoiceSession', () => {
     await flush();
 
     expect(replaceTrack).toHaveBeenLastCalledWith(null);
-    expect(microphone.stop).not.toHaveBeenCalled();
+    expect(microphone.stop).toHaveBeenCalledOnce();
 
     senderClear.resolve();
     await Promise.all([enabling, disabling]);

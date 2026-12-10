@@ -21,13 +21,19 @@ import type {
 } from '../types.js';
 import {
   OrderedCurrentWork,
+  applyRemoteAnswerAndIce,
   clearRetryTimer,
   applyRemoteAnswerWithRecovery,
+  cleanupPartialSessionResources,
+  handleUnexpectedSocketClose,
+  monitorCapturedAudio,
+  recoverPeerUnavailable,
   resetVoiceAfterPeerReplacement,
   schedulePeerRetry,
   settleWithin,
   shutdownSessionResources,
   VOICE_CLEANUP_TIMEOUT_MS,
+  type PartialSessionResources,
 } from './lifecycle-coordination.js';
 import { VoiceSession } from './voice-session.js';
 
@@ -154,14 +160,6 @@ async function captureTab(streamId: string): Promise<MediaStream> {
   });
 }
 
-function monitorCapturedAudio(stream: MediaStream): AudioContext | null {
-  if (stream.getAudioTracks().length === 0) return null;
-  const context = new AudioContext();
-  context.createMediaStreamSource(stream).connect(context.destination);
-  void context.resume();
-  return context;
-}
-
 function preferCodecs(transceiver: RTCRtpTransceiver, kind: 'audio' | 'video'): void {
   const capabilities = RTCRtpSender.getCapabilities(kind);
   if (!capabilities || typeof transceiver.setCodecPreferences !== 'function') return;
@@ -175,84 +173,96 @@ function preferCodecs(transceiver: RTCRtpTransceiver, kind: 'audio' | 'video'): 
 
 function createPeer(session: Session, iceServers: RTCIceServer[]): PeerResources {
   const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
-  const movieTracks = [...session.stream.getVideoTracks(), ...session.stream.getAudioTracks()];
-  for (const track of movieTracks) {
-    const transceiver = pc.addTransceiver(track, {
-      direction: 'sendonly',
-      streams: [session.stream],
+  let voiceSession: VoiceSession | undefined;
+  try {
+    const movieTracks = [...session.stream.getVideoTracks(), ...session.stream.getAudioTracks()];
+    for (const track of movieTracks) {
+      const transceiver = pc.addTransceiver(track, {
+        direction: 'sendonly',
+        streams: [session.stream],
+      });
+      preferCodecs(transceiver, track.kind === 'video' ? 'video' : 'audio');
+    }
+
+    const hostVoiceTransceiver = pc.addTransceiver('audio', { direction: 'sendonly' });
+    preferCodecs(hostVoiceTransceiver, 'audio');
+    const viewerVoiceTransceiver = pc.addTransceiver('audio', { direction: 'recvonly' });
+    preferCodecs(viewerVoiceTransceiver, 'audio');
+
+    voiceSession = new VoiceSession({
+      hostSender: hostVoiceTransceiver.sender,
+      getUserMedia: navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices),
+      createAudioContext: () => new AudioContext(),
+      onLocalState: (state) => {
+        if (activeSession !== session || session.voiceSession !== voiceSession) return;
+        session.localVoiceState = state;
+        sendLocalVoiceState(session);
+      },
+      onStatus: (status) => {
+        if (activeSession === session && session.voiceSession === voiceSession) {
+          notifyVoiceStatus(session.sessionNonce, status);
+        }
+      },
     });
-    preferCodecs(transceiver, track.kind === 'video' ? 'video' : 'audio');
-  }
+    const currentVoiceSession = voiceSession;
 
-  const hostVoiceTransceiver = pc.addTransceiver('audio', { direction: 'sendonly' });
-  preferCodecs(hostVoiceTransceiver, 'audio');
-  const viewerVoiceTransceiver = pc.addTransceiver('audio', { direction: 'recvonly' });
-  preferCodecs(viewerVoiceTransceiver, 'audio');
-
-  let voiceSession: VoiceSession;
-  voiceSession = new VoiceSession({
-    hostSender: hostVoiceTransceiver.sender,
-    getUserMedia: navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices),
-    createAudioContext: () => new AudioContext(),
-    onLocalState: (state) => {
-      if (activeSession !== session || session.voiceSession !== voiceSession) return;
-      session.localVoiceState = state;
-      sendLocalVoiceState(session);
-    },
-    onStatus: (status) => {
-      if (activeSession === session && session.voiceSession === voiceSession) {
-        notifyVoiceStatus(session.sessionNonce, status);
+    pc.addEventListener('icecandidate', (event) => {
+      if (
+        !event.candidate ||
+        activeSession !== session ||
+        session.pc !== pc ||
+        !session.viewerConnected
+      ) {
+        return;
       }
-    },
-  });
-
-  pc.addEventListener('icecandidate', (event) => {
-    if (
-      !event.candidate ||
-      activeSession !== session ||
-      session.pc !== pc ||
-      !session.viewerConnected
-    ) {
-      return;
-    }
-    sendClient(session, 'signal.ice', {
-      candidate: event.candidate.candidate,
-      sdpMid: event.candidate.sdpMid,
-      sdpMLineIndex: event.candidate.sdpMLineIndex,
+      sendClient(session, 'signal.ice', {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex,
+      });
     });
-  });
 
-  pc.addEventListener('connectionstatechange', () => {
-    if (activeSession !== session || session.pc !== pc) return;
-    if (pc.connectionState === 'connected') {
-      session.negotiationRetries = 0;
-      notifyStatus(session.sessionNonce, 'peer-connected');
-    } else if (pc.connectionState === 'failed') {
-      notifyStatus(session.sessionNonce, 'error', 'WebRTC connection failed');
-      notifyCaptureEnded(session.sessionNonce, 'connection-failed');
-    } else if (pc.connectionState === 'disconnected') {
-      notifyStatus(session.sessionNonce, 'disconnected');
-    }
-  });
+    pc.addEventListener('connectionstatechange', () => {
+      if (activeSession !== session || session.pc !== pc) return;
+      if (pc.connectionState === 'connected') {
+        session.negotiationRetries = 0;
+        notifyStatus(session.sessionNonce, 'peer-connected');
+      } else if (pc.connectionState === 'failed') {
+        notifyStatus(session.sessionNonce, 'error', 'WebRTC connection failed');
+        notifyCaptureEnded(session.sessionNonce, 'connection-failed');
+      } else if (pc.connectionState === 'disconnected') {
+        notifyStatus(session.sessionNonce, 'disconnected');
+      }
+    });
 
-  pc.addEventListener('track', (event) => {
-    if (
-      activeSession !== session ||
-      session.pc !== pc ||
-      event.transceiver !== viewerVoiceTransceiver ||
-      event.receiver !== viewerVoiceTransceiver.receiver
-    ) {
-      return;
-    }
-    const eventStream = event.streams[0];
-    const stream =
-      eventStream?.getTracks().length === 1 && eventStream.getTracks()[0] === event.track
-        ? eventStream
-        : new MediaStream([event.track]);
-    void voiceSession.attachRemoteTrack(event.track, stream).catch(() => undefined);
-  });
+    pc.addEventListener('track', (event) => {
+      if (
+        activeSession !== session ||
+        session.pc !== pc ||
+        event.transceiver !== viewerVoiceTransceiver ||
+        event.receiver !== viewerVoiceTransceiver.receiver
+      ) {
+        return;
+      }
+      const eventStream = event.streams[0];
+      const stream =
+        eventStream?.getTracks().length === 1 && eventStream.getTracks()[0] === event.track
+          ? eventStream
+          : new MediaStream([event.track]);
+      void currentVoiceSession.attachRemoteTrack(event.track, stream).catch(() => undefined);
+    });
 
-  return { pc, voiceSession, hostVoiceTransceiver, viewerVoiceTransceiver };
+    return {
+      pc,
+      voiceSession: currentVoiceSession,
+      hostVoiceTransceiver,
+      viewerVoiceTransceiver,
+    };
+  } catch (error) {
+    if (voiceSession) void voiceSession.dispose();
+    pc.close();
+    throw error;
+  }
 }
 
 function replacePeer(
@@ -388,16 +398,18 @@ async function applyRemoteAnswer(
   isCurrent: () => boolean,
 ): Promise<void> {
   if (!isCurrent()) return;
-  await peer.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
-  if (!isCurrent()) return;
-  clearRetryTimer(session, (handle) => window.clearTimeout(handle));
-  session.negotiating = false;
-  session.negotiationRetries = 0;
-  for (const candidate of session.remoteIce.splice(0)) {
-    if (!isCurrent()) return;
-    await peer.pc.addIceCandidate(candidate);
-    if (!isCurrent()) return;
-  }
+  const queuedIce = session.remoteIce.splice(0);
+  await applyRemoteAnswerAndIce(
+    peer.pc,
+    { type: 'answer', sdp: payload.sdp },
+    queuedIce,
+    isCurrent,
+    () => {
+      clearRetryTimer(session, (handle) => window.clearTimeout(handle));
+      session.negotiating = false;
+      session.negotiationRetries = 0;
+    },
+  );
 }
 
 async function applyRemoteIce(
@@ -505,8 +517,25 @@ async function handleServerMessage(
         sendPlaybackState(session, session.sequencer.reconcile(message.payload.currentState));
       }
       if (isCurrent() && message.payload.code === 'PEER_UNAVAILABLE') {
-        session.negotiating = false;
-        scheduleNegotiationRetry(session);
+        await recoverPeerUnavailable(
+          isCurrent,
+          peer.pc.signalingState,
+          () => {
+            clearRetryTimer(session, (handle) => window.clearTimeout(handle));
+            session.negotiating = false;
+          },
+          async () => {
+            await replacePeer(session, iceServers, true);
+            return (
+              activeSession === session &&
+              !session.stopped &&
+              session.pc !== peer.pc &&
+              session.authenticated &&
+              session.viewerConnected
+            );
+          },
+          () => scheduleNegotiationRetry(session),
+        );
       }
       return;
     case 'room.ended':
@@ -520,83 +549,111 @@ async function handleServerMessage(
 
 async function startSession(message: StartCaptureMessage): Promise<void> {
   await stopSession(false);
-  const stream = await captureTab(message.streamId);
-  const audioContext = monitorCapturedAudio(stream);
-  const iceServers = buildIceServers(message.turnCredentials);
+  const partial: PartialSessionResources = {};
+  let session: Session | null = null;
+  try {
+    const stream = await captureTab(message.streamId);
+    partial.stream = stream;
+    const audioContext = await monitorCapturedAudio(
+      stream,
+      () => new AudioContext(),
+      () => notifyStatus(message.sessionNonce, 'error', 'Captured audio monitor failed'),
+    );
+    partial.audioContext = audioContext;
+    const iceServers = buildIceServers(message.turnCredentials);
 
-  const placeholder = {} as Session;
-  const session: Session = Object.assign(placeholder, {
-    sessionNonce: message.sessionNonce,
-    pc: null,
-    ws: null,
-    stream,
-    audioContext,
-    sequencer: new PlaybackStateSequencer(),
-    remoteIce: [],
-    authenticated: false,
-    viewerConnected: false,
-    negotiating: false,
-    negotiationRetries: 0,
-    stopped: false,
-    retryTimer: null,
-    peerReplacement: null,
-    localVoiceState: { ...VOICE_OFF },
-    serverMessages: null as unknown as OrderedCurrentWork<PeerIdentity>,
-  });
-  Object.assign(session, createPeer(session, iceServers));
-  session.serverMessages = new OrderedCurrentWork((peer) => isCurrentPeer(session, peer));
-
-  const wsUrl = new URL(
-    `/v1/rooms/${encodeURIComponent(message.roomId)}/socket`,
-    message.backendUrl,
-  );
-  wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-  session.ws = new WebSocket(wsUrl);
-  activeSession = session;
-  notifyStatus(session.sessionNonce, 'connecting');
-
-  for (const track of stream.getTracks()) {
-    track.addEventListener('ended', () => {
-      if (activeSession !== session) return;
-      notifyCaptureEnded(session.sessionNonce, 'track-ended');
-      void stopSession(false);
+    const placeholder = {} as Session;
+    const currentSession: Session = Object.assign(placeholder, {
+      sessionNonce: message.sessionNonce,
+      pc: null,
+      ws: null,
+      stream,
+      audioContext,
+      sequencer: new PlaybackStateSequencer(),
+      remoteIce: [],
+      authenticated: false,
+      viewerConnected: false,
+      negotiating: false,
+      negotiationRetries: 0,
+      stopped: false,
+      retryTimer: null,
+      peerReplacement: null,
+      localVoiceState: { ...VOICE_OFF },
+      serverMessages: null as unknown as OrderedCurrentWork<PeerIdentity>,
     });
-  }
+    session = currentSession;
+    Object.assign(currentSession, createPeer(currentSession, iceServers));
+    partial.peer = currentSession.pc;
+    partial.voiceSession = currentSession.voiceSession;
+    currentSession.serverMessages = new OrderedCurrentWork((peer) =>
+      isCurrentPeer(currentSession, peer),
+    );
 
-  session.ws.addEventListener('open', () => {
-    if (activeSession !== session) return;
-    sendClient(session, 'session.authenticate', { token: message.hostToken });
-  });
-  session.ws.addEventListener('message', (event: MessageEvent<string>) => {
-    if (activeSession !== session) return;
-    try {
-      const parsed = parseServerMessage(event.data);
-      const peer = capturePeer(session);
-      void session.serverMessages
-        .enqueue(
-          peer,
-          (isCurrent) => handleServerMessage(session, parsed, iceServers, peer, isCurrent),
-          false,
-        )
-        .catch(() => {
-          if (isCurrentPeer(session, peer)) {
-            notifyStatus(session.sessionNonce, 'error', 'Invalid signaling transition');
-          }
-        });
-    } catch {
-      notifyStatus(session.sessionNonce, 'error', 'Invalid server message');
+    const wsUrl = new URL(
+      `/v1/rooms/${encodeURIComponent(message.roomId)}/socket`,
+      message.backendUrl,
+    );
+    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    currentSession.ws = new WebSocket(wsUrl);
+    partial.socket = currentSession.ws;
+    activeSession = currentSession;
+    notifyStatus(currentSession.sessionNonce, 'connecting');
+
+    for (const track of stream.getTracks()) {
+      track.addEventListener('ended', () => {
+        if (activeSession !== currentSession) return;
+        notifyCaptureEnded(currentSession.sessionNonce, 'track-ended');
+        void stopSession(false);
+      });
     }
-  });
-  session.ws.addEventListener('close', () => {
-    if (activeSession !== session) return;
-    notifyStatus(session.sessionNonce, 'disconnected');
-    void stopSession(false);
-  });
-  session.ws.addEventListener('error', () => {
-    if (activeSession === session) {
-      notifyStatus(session.sessionNonce, 'error', 'WebSocket connection failed');
+
+    currentSession.ws.addEventListener('open', () => {
+      if (activeSession !== currentSession) return;
+      sendClient(currentSession, 'session.authenticate', { token: message.hostToken });
+    });
+    currentSession.ws.addEventListener('message', (event: MessageEvent<string>) => {
+      if (activeSession !== currentSession) return;
+      try {
+        const parsed = parseServerMessage(event.data);
+        const peer = capturePeer(currentSession);
+        void currentSession.serverMessages
+          .enqueue(
+            peer,
+            (isCurrent) =>
+              handleServerMessage(currentSession, parsed, iceServers, peer, isCurrent),
+            false,
+          )
+          .catch(() => {
+            if (isCurrentPeer(currentSession, peer)) {
+              notifyStatus(currentSession.sessionNonce, 'error', 'Invalid signaling transition');
+            }
+          });
+      } catch {
+        notifyStatus(currentSession.sessionNonce, 'error', 'Invalid server message');
+      }
+    });
+    currentSession.ws.addEventListener('close', () => {
+      void handleUnexpectedSocketClose(
+        () => activeSession === currentSession,
+        currentSession.stopped,
+        () => notifyStatus(currentSession.sessionNonce, 'disconnected'),
+        () => notifyCaptureEnded(currentSession.sessionNonce, 'connection-failed'),
+        () => stopSession(false),
+      );
+    });
+    currentSession.ws.addEventListener('error', () => {
+      if (activeSession === currentSession) {
+        notifyStatus(currentSession.sessionNonce, 'error', 'WebSocket connection failed');
+      }
+    });
+  } catch (error) {
+    if (session && activeSession === session) {
+      await stopSession(false);
+    } else {
+      await cleanupPartialSessionResources(partial);
     }
-  });
+    throw error;
+  }
 }
 
 async function stopSession(notify = true): Promise<void> {
