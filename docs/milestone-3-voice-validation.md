@@ -82,10 +82,10 @@ Bu tablo Task 10 sonundaki statik/otomatik doğrulamayı kaydeder; direct ICE ve
 
 | Gate | Sonuç | Sayım/not |
 |---|---|---|
-| `npm test` | PASS | 18 test dosyası, 244 test |
+| `npm test` | PASS | 18 test dosyası, 262 test |
 | `npm run typecheck` | PASS | 4 workspace |
 | `npm run build` | PASS | 4 workspace |
-| Android `flutter test` | PASS | 141 test; proxy env yalnız local runner sürecinden çıkarıldı |
+| Android `flutter test` | PASS | 145 test; proxy env yalnız local runner sürecinden çıkarıldı |
 | Android `flutter analyze --no-pub` | PASS | 0 issue |
 | Dart format check | PASS | 25 dosya, 0 değişiklik |
 | `git diff --check` | PASS | whitespace hatası yok |
