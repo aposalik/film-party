@@ -50,13 +50,14 @@ class WebRtcViewer {
   late final LocalVoiceSession _localVoice;
   final HostVoiceSettings _hostVoiceSettings = HostVoiceSettings();
   final SerialOperationQueue _lifecycleQueue = SerialOperationQueue();
+  SerialOperationQueue _signalingQueue = SerialOperationQueue();
   final SerialOperationQueue _remoteVolumeQueue = SerialOperationQueue();
   final Set<Future<void>> _hostTrackRoutes = {};
   final List<Object> _deferredLifecycleErrors = [];
-  final List<RTCIceCandidate> _pendingRemoteIce = [];
+  final Map<int, List<RTCIceCandidate>> _pendingRemoteIce = {};
   RTCPeerConnection? _peer;
   void Function(IcePayload ice)? onLocalIce;
-  bool _remoteDescriptionSet = false;
+  int? _remoteDescriptionGeneration;
   bool _rendererInitialized = false;
   RTCRtpTransceiver? _movieVideoTransceiver;
   RTCRtpTransceiver? _movieAudioTransceiver;
@@ -94,6 +95,7 @@ class WebRtcViewer {
       return Future<void>.error(StateError('WebRTC viewer is disposed'));
     }
     final generation = ++_peerGeneration;
+    _invalidateSignalingState();
     ++_hostVolumeRevision;
     _resetting = true;
     return _lifecycleQueue.run(
@@ -215,7 +217,9 @@ class WebRtcViewer {
         ),
       );
     };
-    peer.onTrack = (event) => _routeTrack(event, peer, generation);
+    peer.onTrack = (event) {
+      unawaited(_routeTrack(event, peer, generation));
+    };
     peer.onConnectionState = (state) {
       if (!_ownsPeer(peer, generation) || _connectionStates.isClosed) return;
       _connectionStates.add(state.name);
@@ -235,6 +239,10 @@ class WebRtcViewer {
     _hostTrackRoutes.add(operation);
     try {
       await operation;
+    } catch (_) {
+      if (_ownsPeer(peer, generation) && !_stateFailures.isClosed) {
+        _publishStateFailure();
+      }
     } finally {
       _hostTrackRoutes.remove(operation);
     }
@@ -417,37 +425,97 @@ class WebRtcViewer {
     if (!_stateFailures.isClosed) _stateFailures.add(null);
   }
 
-  Future<String> acceptOffer(String sdp) async {
-    final peer = _requirePeer();
-    await peer.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
-    if (!identical(_peer, peer) || _disposed || _resetting) {
-      throw StateError('WebRTC viewer session changed');
+  Future<String> acceptOffer(String sdp) {
+    try {
+      final peer = _requirePeer();
+      final generation = _peerGeneration;
+      final queue = _signalingQueue;
+      return queue.run(() => _acceptOffer(peer, generation, sdp));
+    } catch (_) {
+      return Future<String>.error(StateError('WebRTC signaling unavailable'));
     }
-    _remoteDescriptionSet = true;
-    for (final candidate in _pendingRemoteIce) {
-      await peer.addCandidate(candidate);
-    }
-    _pendingRemoteIce.clear();
-    final answer = await peer.createAnswer();
-    await peer.setLocalDescription(answer);
-    final answerSdp = answer.sdp;
-    if (answerSdp == null || answerSdp.isEmpty) {
-      throw StateError('WebRTC answer SDP is empty');
-    }
-    return answerSdp;
   }
 
-  Future<void> addRemoteIce(IcePayload ice) async {
-    final candidate = RTCIceCandidate(
-      ice.candidate,
-      ice.sdpMid,
-      ice.sdpMLineIndex,
-    );
-    if (!_remoteDescriptionSet) {
-      _pendingRemoteIce.add(candidate);
-      return;
+  Future<String> _acceptOffer(
+    RTCPeerConnection peer,
+    int generation,
+    String sdp,
+  ) async {
+    try {
+      _ensureSignalingOwner(peer, generation);
+      await peer.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      _ensureSignalingOwner(peer, generation);
+      _remoteDescriptionGeneration = generation;
+
+      final pending = _pendingRemoteIce[generation];
+      if (pending != null) {
+        for (final candidate in List<RTCIceCandidate>.of(pending)) {
+          await peer.addCandidate(candidate);
+          _ensureSignalingOwner(peer, generation);
+        }
+        if (identical(_pendingRemoteIce[generation], pending)) {
+          _pendingRemoteIce.remove(generation);
+        }
+      }
+
+      final answer = await peer.createAnswer();
+      _ensureSignalingOwner(peer, generation);
+      await peer.setLocalDescription(answer);
+      _ensureSignalingOwner(peer, generation);
+      final answerSdp = answer.sdp;
+      if (answerSdp == null || answerSdp.isEmpty) {
+        throw StateError('WebRTC answer SDP is empty');
+      }
+      return answerSdp;
+    } catch (_) {
+      throw StateError('WebRTC signaling failed');
     }
-    await _requirePeer().addCandidate(candidate);
+  }
+
+  Future<void> addRemoteIce(IcePayload ice) {
+    try {
+      final peer = _requirePeer();
+      final generation = _peerGeneration;
+      final queue = _signalingQueue;
+      final candidate = RTCIceCandidate(
+        ice.candidate,
+        ice.sdpMid,
+        ice.sdpMLineIndex,
+      );
+      return queue.run(() => _addRemoteIce(peer, generation, candidate));
+    } catch (_) {
+      return Future<void>.error(StateError('WebRTC signaling unavailable'));
+    }
+  }
+
+  Future<void> _addRemoteIce(
+    RTCPeerConnection peer,
+    int generation,
+    RTCIceCandidate candidate,
+  ) async {
+    try {
+      _ensureSignalingOwner(peer, generation);
+      if (_remoteDescriptionGeneration != generation) {
+        _pendingRemoteIce.putIfAbsent(generation, () => []).add(candidate);
+        return;
+      }
+      await peer.addCandidate(candidate);
+      _ensureSignalingOwner(peer, generation);
+    } catch (_) {
+      throw StateError('WebRTC signaling failed');
+    }
+  }
+
+  void _ensureSignalingOwner(RTCPeerConnection peer, int generation) {
+    if (!_ownsPeer(peer, generation)) {
+      throw StateError('WebRTC viewer session changed');
+    }
+  }
+
+  void _invalidateSignalingState() {
+    _signalingQueue = SerialOperationQueue();
+    _remoteDescriptionGeneration = null;
+    _pendingRemoteIce.clear();
   }
 
   RTCPeerConnection _requirePeer() {
@@ -461,6 +529,7 @@ class WebRtcViewer {
   Future<void> resetSession() {
     if (_disposed) return _disposePromise ?? Future<void>.value();
     final generation = ++_peerGeneration;
+    _invalidateSignalingState();
     ++_hostVolumeRevision;
     _resetting = true;
     final operation = _lifecycleQueue.run(() async {
@@ -484,8 +553,6 @@ class WebRtcViewer {
     final errors = <Object>[..._deferredLifecycleErrors];
     _deferredLifecycleErrors.clear();
     onLocalIce = null;
-    _pendingRemoteIce.clear();
-    _remoteDescriptionSet = false;
 
     final peer = _peer;
     final hostTrack = _hostVoiceTrack;
@@ -612,6 +679,7 @@ class WebRtcViewer {
     if (pending != null) return pending;
     _disposed = true;
     ++_peerGeneration;
+    _invalidateSignalingState();
     ++_hostVolumeRevision;
     _resetting = true;
     final operation = _lifecycleQueue.run(_disposeLifecycle);

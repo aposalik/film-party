@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watch_together/models/voice_state.dart';
+import 'package:watch_together/src/protocol/protocol.dart';
 import 'package:watch_together/src/webrtc/webrtc_viewer.dart';
 
 void main() {
@@ -300,6 +301,131 @@ void main() {
     expect(viewer.hostVoiceTrack, isNull);
     await connectionSubscription.cancel();
     await iceSubscription.cancel();
+  });
+
+  test(
+    'renderer routing failure is handled without an unhandled future',
+    () async {
+      await viewer.initialize(const []);
+      renderer.failSetStream = true;
+      final failures = <void>[];
+      final unhandled = <Object>[];
+      final subscription = viewer.stateFailures.listen(failures.add);
+      final event = RTCTrackEvent(
+        track: _FakeTrack('video'),
+        streams: [_FakeStream('movie')],
+        transceiver: peer.addedTransceivers[0],
+        receiver: peer.addedTransceivers[0].receiver,
+      );
+
+      runZonedGuarded(() => peer.onTrack?.call(event), (error, _) {
+        unhandled.add(error);
+      });
+      await _flushMicrotasks();
+
+      expect(unhandled, isEmpty);
+      expect(failures, hasLength(1));
+      await subscription.cancel();
+      renderer.failSetStream = false;
+    },
+  );
+
+  test('reset invalidates every deferred answer stage', () async {
+    for (final stage in _AnswerStage.values) {
+      await viewer.dispose();
+      final stalePeer = _FakePeer();
+      final gate = Completer<void>();
+      stalePeer.gateAnswerStage(stage, gate);
+      viewer = WebRtcViewer(
+        peerFactory: (_, _) async => stalePeer,
+        rendererBinding: renderer,
+        setTrackVolume: volume.call,
+      );
+      await viewer.initialize(const []);
+
+      final answer = viewer.acceptOffer('offer');
+      await _flushMicrotasks();
+      final reset = viewer.resetSession();
+      await reset;
+      gate.complete();
+
+      await expectLater(answer, throwsStateError, reason: stage.name);
+    }
+  });
+
+  test('dispose invalidates deferred candidate application', () async {
+    await viewer.initialize(const []);
+    await viewer.acceptOffer('offer');
+    final gate = Completer<void>();
+    peer.candidateGates.add(gate);
+
+    final adding = viewer.addRemoteIce(
+      const IcePayload(candidate: 'old', sdpMid: '0', sdpMLineIndex: 0),
+    );
+    await _flushMicrotasks();
+    final disposing = viewer.dispose();
+    await disposing;
+    gate.complete();
+
+    await expectLater(adding, throwsStateError);
+  });
+
+  test('stale signaling cannot consume new-session ICE', () async {
+    await viewer.dispose();
+    final oldPeer = _FakePeer();
+    final newPeer = _FakePeer();
+    final remoteGate = Completer<void>();
+    oldPeer.setRemoteGate = remoteGate;
+    var factories = 0;
+    viewer = WebRtcViewer(
+      peerFactory: (_, _) async => factories++ == 0 ? oldPeer : newPeer,
+      rendererBinding: renderer,
+      setTrackVolume: volume.call,
+    );
+    await viewer.initialize(const []);
+
+    final staleAnswer = viewer.acceptOffer('old-offer');
+    final staleIce = viewer.addRemoteIce(
+      const IcePayload(candidate: 'old-ice', sdpMid: '0', sdpMLineIndex: 0),
+    );
+    await _flushMicrotasks();
+    await viewer.resetSession();
+    await viewer.initialize(const []);
+    final newIce = viewer.addRemoteIce(
+      const IcePayload(candidate: 'new-ice', sdpMid: '0', sdpMLineIndex: 0),
+    );
+    final newAnswer = viewer.acceptOffer('new-offer');
+    remoteGate.complete();
+
+    await expectLater(staleAnswer, throwsStateError);
+    await expectLater(staleIce, throwsStateError);
+    await newIce;
+    expect(await newAnswer, 'answer');
+    expect(oldPeer.candidateValues, isEmpty);
+    expect(newPeer.candidateValues, ['new-ice']);
+  });
+
+  test('signaling operations preserve invocation order', () async {
+    await viewer.initialize(const []);
+    final remoteGate = Completer<void>();
+    peer.setRemoteGate = remoteGate;
+
+    final answer = viewer.acceptOffer('offer');
+    final candidate = viewer.addRemoteIce(
+      const IcePayload(candidate: 'after-offer', sdpMid: '0', sdpMLineIndex: 0),
+    );
+    await _flushMicrotasks();
+    expect(peer.signalingCalls, ['setRemote:offer']);
+
+    remoteGate.complete();
+    expect(await answer, 'answer');
+    await candidate;
+    expect(peer.signalingCalls, [
+      'setRemote:offer',
+      'createAnswer',
+      'setLocal:answer',
+      'addCandidate:after-offer',
+    ]);
   });
 
   test(
@@ -687,6 +813,8 @@ void main() {
   });
 }
 
+enum _AnswerStage { setRemote, createAnswer, setLocal }
+
 class _FakePeer extends RTCPeerConnection {
   final transceiverRequests = <(RTCRtpMediaType, TransceiverDirection)>[];
   final addedTransceivers = <_FakeTransceiver>[];
@@ -698,6 +826,23 @@ class _FakePeer extends RTCPeerConnection {
   bool disposed = false;
   int closeCount = 0;
   int disposeCount = 0;
+  Completer<void>? setRemoteGate;
+  Completer<void>? createAnswerGate;
+  Completer<void>? setLocalGate;
+  final candidateGates = <Completer<void>>[];
+  final candidateValues = <String>[];
+  final signalingCalls = <String>[];
+
+  void gateAnswerStage(_AnswerStage stage, Completer<void> gate) {
+    switch (stage) {
+      case _AnswerStage.setRemote:
+        setRemoteGate = gate;
+      case _AnswerStage.createAnswer:
+        createAnswerGate = gate;
+      case _AnswerStage.setLocal:
+        setLocalGate = gate;
+    }
+  }
 
   @override
   Future<RTCRtpTransceiver> addTransceiver({
@@ -747,21 +892,39 @@ class _FakePeer extends RTCPeerConnection {
       ),
     );
     if (result is Future<void>) await result;
+    await _flushMicrotasks();
   }
 
   @override
-  Future<void> addCandidate(RTCIceCandidate candidate) async {}
+  Future<void> addCandidate(RTCIceCandidate candidate) async {
+    signalingCalls.add('addCandidate:${candidate.candidate}');
+    candidateValues.add(candidate.candidate ?? '');
+    if (candidateGates.isNotEmpty) await candidateGates.removeAt(0).future;
+  }
 
   @override
   Future<RTCSessionDescription> createAnswer([
     Map<String, dynamic>? constraints,
-  ]) async => RTCSessionDescription('answer', 'answer');
+  ]) async {
+    signalingCalls.add('createAnswer');
+    final gate = createAnswerGate;
+    if (gate != null) await gate.future;
+    return RTCSessionDescription('answer', 'answer');
+  }
 
   @override
-  Future<void> setLocalDescription(RTCSessionDescription description) async {}
+  Future<void> setLocalDescription(RTCSessionDescription description) async {
+    signalingCalls.add('setLocal:${description.sdp}');
+    final gate = setLocalGate;
+    if (gate != null) await gate.future;
+  }
 
   @override
-  Future<void> setRemoteDescription(RTCSessionDescription description) async {}
+  Future<void> setRemoteDescription(RTCSessionDescription description) async {
+    signalingCalls.add('setRemote:${description.sdp}');
+    final gate = setRemoteGate;
+    if (gate != null) await gate.future;
+  }
 
   @override
   Future<void> close() async {
