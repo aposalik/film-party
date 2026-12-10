@@ -1,7 +1,7 @@
 # Milestone 3 Voice — Sistem Tasarımı
 
-**Tarih:** 2026-12-08  
-**Durum:** Onaylandı  
+**Tarih:** 2026-12-08
+**Durum:** Onaylandı
 **Kapsam:** Chrome tab host ↔ Android viewer arasında çift yönlü, izin kontrollü voice
 
 ## 1. Amaç

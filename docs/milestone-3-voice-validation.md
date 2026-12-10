@@ -76,22 +76,22 @@ Yerel varsayılanlar `.env.example` içinde `HOST=127.0.0.1`, `PORT=3000`, `PUBL
 
 **Forced TURN notu:** Repository'de relay-only transport policy açan bir script/CLI yoktur. Sadece TURN endpoint'inin `200` dönmesi veya candidate listesinde relay adayının bulunması yeterli değildir. Satırlar ancak seçilen candidate pair gerçekten `relay` ise çalıştırılmış sayılır; bu koşul sağlanamıyorsa durum `BLOCKED` kalır.
 
-## Task 8 otomatik gate kaydı
+## Final otomatik gate kaydı
 
-Bu tablo yalnız statik/otomatik doğrulamayı kaydeder; direct ICE veya forced TURN kabul kanıtı değildir.
+Bu tablo Task 10 sonundaki statik/otomatik doğrulamayı kaydeder; direct ICE veya forced TURN kabul kanıtı değildir.
 
 | Gate | Sonuç | Sayım/not |
 |---|---|---|
-| `npm test` | PASS | 18 test dosyası, 235 test |
+| `npm test` | PASS | 18 test dosyası, 244 test |
 | `npm run typecheck` | PASS | 4 workspace |
 | `npm run build` | PASS | 4 workspace |
-| Android `flutter test` | PASS | 134 test; proxy env yalnız local runner sürecinden çıkarıldı |
+| Android `flutter test` | PASS | 141 test; proxy env yalnız local runner sürecinden çıkarıldı |
 | Android `flutter analyze --no-pub` | PASS | 0 issue |
 | Dart format check | PASS | 25 dosya, 0 değişiklik |
 | `git diff --check` | PASS | whitespace hatası yok |
 | Task 8 privacy scan | PASS | 5 değişen dosya; secret signature/runtime log addition yok |
 
-Ham komut çıktıları ignored `_progress/milestone-3-task8/` dizinindedir; credential/SDP/device label/track ID içeren manual medya kanıtı değildir.
+Ham komut çıktıları ignored `_progress/` kayıtlarındadır; credential/SDP/device label/track ID içeren manual medya kanıtı değildir.
 
 ## Ortak run bilgileri
 
