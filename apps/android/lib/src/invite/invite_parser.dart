@@ -52,7 +52,7 @@ class InviteParser {
       roomId = uri.queryParameters['room'] ?? '';
       backend = backendValue == null
           ? Uri()
-          : (Uri.tryParse(backendValue) ?? Uri());
+          : _withoutFragment(Uri.tryParse(backendValue) ?? Uri());
     } else if ((uri.scheme == 'http' || uri.scheme == 'https') &&
         uri.host.isNotEmpty) {
       final segments = uri.pathSegments;
@@ -63,10 +63,8 @@ class InviteParser {
         );
       }
       roomId = segments.last;
-      backend = uri.replace(
-        pathSegments: segments.sublist(0, joinIndex),
-        query: null,
-        fragment: null,
+      backend = _withoutQueryAndFragment(
+        uri.replace(pathSegments: segments.sublist(0, joinIndex)),
       );
     } else {
       throw const InviteParseException(
@@ -103,12 +101,31 @@ class InviteParser {
         uri.host.isEmpty) {
       throw const InviteParseException('Backend adresi geçersiz.');
     }
-    uri = _withoutTrailingSlash(uri.replace(query: null, fragment: null));
+    uri = _withoutTrailingSlash(_withoutQueryAndFragment(uri));
     if (rewriteEmulatorLocalhost &&
         (uri.host == 'localhost' || uri.host == '127.0.0.1')) {
       uri = uri.replace(host: '10.0.2.2');
     }
     return uri;
+  }
+
+  static Uri _withoutFragment(Uri uri) {
+    final value = uri.toString();
+    final fragmentIndex = value.indexOf('#');
+    return fragmentIndex < 0
+        ? uri
+        : Uri.parse(value.substring(0, fragmentIndex));
+  }
+
+  static Uri _withoutQueryAndFragment(Uri uri) {
+    final value = uri.toString();
+    final queryIndex = value.indexOf('?');
+    final fragmentIndex = value.indexOf('#');
+    final indexes = [queryIndex, fragmentIndex].where((index) => index >= 0);
+    if (indexes.isEmpty) return uri;
+    return Uri.parse(
+      value.substring(0, indexes.reduce((a, b) => a < b ? a : b)),
+    );
   }
 
   static Uri _withoutTrailingSlash(Uri uri) {

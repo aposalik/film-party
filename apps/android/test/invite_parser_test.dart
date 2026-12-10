@@ -5,14 +5,19 @@ void main() {
   const room = '123e4567-e89b-42d3-a456-426614174000';
   const token = 'abcdefghijklmnopqrstuvwxyzABCDEF1234567890_-';
 
-  test('parses normal backend invite and preserves base path', () {
-    final invite = InviteParser.parse(
-      'https://example.com/api/join/$room#token=$token',
-    );
-    expect(invite.backend.toString(), 'https://example.com/api');
-    expect(invite.roomId, room);
-    expect(invite.inviteToken, token);
-  });
+  test(
+    'strips the invite fragment from the backend and preserves base path',
+    () {
+      final invite = InviteParser.parse(
+        'https://example.com/api/join/$room?source=test#token=$token',
+      );
+      expect(invite.backend.toString(), 'https://example.com/api');
+      expect(invite.backend.hasFragment, isFalse);
+      expect(invite.backend.toString(), isNot(contains(token)));
+      expect(invite.roomId, room);
+      expect(invite.inviteToken, token);
+    },
+  );
 
   test('parses custom scheme invite', () {
     final invite = InviteParser.parse(
@@ -22,17 +27,28 @@ void main() {
     expect(invite.roomId, room);
   });
 
-  test('rewrites localhost only when requested', () {
+  test('rewrites localhost only when requested without retaining secrets', () {
     final rewritten = InviteParser.parse(
       'http://127.0.0.1:3000/join/$room#token=$token',
       rewriteEmulatorLocalhost: true,
     );
-    expect(rewritten.backend.host, '10.0.2.2');
+    expect(rewritten.backend.toString(), 'http://10.0.2.2:3000');
+    expect(rewritten.backend.toString(), isNot(contains(token)));
 
     final unchanged = InviteParser.parse(
       'http://localhost:3000/join/$room#token=$token',
     );
-    expect(unchanged.backend.host, 'localhost');
+    expect(unchanged.backend.toString(), 'http://localhost:3000');
+  });
+
+  test('sanitizes a manually entered backend before localhost rewrite', () {
+    final backend = InviteParser.parseBackend(
+      'http://localhost:3000/api/?debug=true#token=$token',
+      rewriteEmulatorLocalhost: true,
+    );
+
+    expect(backend.toString(), 'http://10.0.2.2:3000/api');
+    expect(backend.toString(), isNot(contains(token)));
   });
 
   test('rejects missing token and invalid room', () {
