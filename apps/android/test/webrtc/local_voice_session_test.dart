@@ -23,6 +23,7 @@ void main() {
       getUserMedia: userMedia.call,
       setMicrophoneMute: mute.call,
       isPermissionFailure: (error) => error is _PermissionFailure,
+      cleanupTimeout: const Duration(milliseconds: 20),
       onState: states.add,
       onFailure: (source) {
         expect(source, WebRtcStateFailureSource.localMicrophone);
@@ -207,56 +208,48 @@ void main() {
     expect(session.state.phase, VoicePhase.live);
   });
 
-  test('each cancelled generation owns a fresh ordered sender clear', () async {
-    final attachOne = _Deferred<void>();
-    final clearOne = _Deferred<void>();
-    final attachTwo = _Deferred<void>();
-    final clearTwo = _Deferred<void>();
-    final firstTrack = _FakeTrack('audio');
-    final secondTrack = _FakeTrack('audio');
-    userMedia.enqueueStream(_FakeStream([firstTrack]));
-    userMedia.enqueueStream(_FakeStream([secondTrack]));
-    var clearCount = 0;
-    sender.onReplace = (value) async {
-      if (identical(value, firstTrack)) await attachOne.future;
-      if (identical(value, secondTrack)) await attachTwo.future;
-      if (value == null) {
-        clearCount += 1;
-        await (clearCount == 1 ? clearOne.future : clearTwo.future);
-      }
-    };
+  test(
+    'cancelled generations use fresh sender queues and latest intent',
+    () async {
+      final attachOne = _Deferred<void>();
+      final attachTwo = _Deferred<void>();
+      final firstTrack = _FakeTrack('audio');
+      final secondTrack = _FakeTrack('audio');
+      userMedia.enqueueStream(_FakeStream([firstTrack]));
+      userMedia.enqueueStream(_FakeStream([secondTrack]));
+      sender.onReplace = (value) async {
+        if (identical(value, firstTrack)) await attachOne.future;
+        if (identical(value, secondTrack)) await attachTwo.future;
+      };
 
-    final firstEnable = session.enable();
-    await _flush();
-    final firstDisable = session.disable();
-    final secondEnable = session.enable();
-    await _flush();
-    final secondDisable = session.disable();
+      final firstEnable = session.enable();
+      await _flush();
+      final firstDisable = session.disable();
+      final secondEnable = session.enable();
+      await _flush();
+      final secondDisable = session.disable();
+      await _flush();
 
-    expect(sender.replacements, [firstTrack]);
-    attachOne.complete();
-    await _flush();
-    expect(sender.replacements, [firstTrack, null]);
-    expect(firstTrack.stopCount, 0);
+      expect(sender.replacements, [firstTrack, secondTrack]);
+      expect(firstTrack.stopCount, 1);
+      expect(secondTrack.stopCount, 1);
 
-    clearOne.complete();
-    await _flush();
-    expect(sender.replacements, [firstTrack, null, secondTrack]);
-    expect(firstTrack.stopCount, 1);
+      attachOne.complete();
+      attachTwo.complete();
+      await Future.wait([
+        firstEnable,
+        firstDisable,
+        secondEnable,
+        secondDisable,
+      ]);
 
-    attachTwo.complete();
-    await _flush();
-    expect(sender.replacements, [firstTrack, null, secondTrack, null]);
-    expect(secondTrack.stopCount, 0);
-
-    clearTwo.complete();
-    await Future.wait([firstEnable, firstDisable, secondEnable, secondDisable]);
-
-    expect(firstTrack.stopCount, 1);
-    expect(secondTrack.stopCount, 1);
-    expect(sender.replacements.last, isNull);
-    expect(session.state.phase, VoicePhase.off);
-  });
+      expect(sender.replacements.where((value) => value == null), hasLength(2));
+      expect(firstTrack.stopCount, 1);
+      expect(secondTrack.stopCount, 1);
+      expect(sender.replacements.last, isNull);
+      expect(session.state.phase, VoicePhase.off);
+    },
+  );
 
   test(
     'mute then unmute preserves invocation order and latest intent',
@@ -325,33 +318,48 @@ void main() {
     },
   );
 
-  test('disable makes a deferred mute completion harmless', () async {
+  test('hung mute cannot delay capture shutdown or disable', () async {
     final track = _FakeTrack('audio');
-    userMedia.enqueueStream(_FakeStream([track]));
+    final stream = _FakeStream([track]);
+    userMedia.enqueueStream(stream);
     await session.enable();
     final nativeMute = _Deferred<void>();
     mute.onCall = (_, _) => nativeMute.future;
 
-    final muting = session.setMuted(true);
+    unawaited(session.setMuted(true));
     await _flush();
-    var disableSettled = false;
-    final disabling = session.disable().then((_) => disableSettled = true);
+    final disabling = session.disable();
     await _flush();
 
     expect(sender.replacements.last, isNull);
-    expect(track.stopCount, 0);
-    expect(disableSettled, isFalse);
-
-    nativeMute.complete();
-    await Future.wait([muting, disabling]);
-
     expect(track.stopCount, 1);
+    expect(stream.disposeCount, 1);
+    await disabling.timeout(const Duration(milliseconds: 200));
     expect(session.state.phase, VoicePhase.off);
     expect(states.last.phase, VoicePhase.off);
   });
 
+  test('hung sender clear cannot delay capture shutdown or disable', () async {
+    final track = _FakeTrack('audio');
+    final stream = _FakeStream([track]);
+    userMedia.enqueueStream(stream);
+    await session.enable();
+    final nativeClear = _Deferred<void>();
+    sender.onReplace = (value) =>
+        value == null ? nativeClear.future : Future<void>.value();
+
+    final disabling = session.disable();
+    await _flush();
+
+    expect(sender.replacements.last, isNull);
+    expect(track.stopCount, 1);
+    expect(stream.disposeCount, 1);
+    await disabling.timeout(const Duration(milliseconds: 200));
+    expect(session.state.phase, VoicePhase.off);
+  });
+
   test(
-    'new live attach waits old global mute then explicitly unmutes',
+    'late old mute completion reapplies current unmute without stale state',
     () async {
       final oldTrack = _FakeTrack('audio');
       final newTrack = _FakeTrack('audio');
@@ -365,78 +373,98 @@ void main() {
 
       final muting = session.setMuted(true);
       await _flush();
-      final disabling = session.disable();
-      final enabling = session.enable();
-      await _flush();
+      await session.disable().timeout(const Duration(milliseconds: 200));
+      await session.enable();
 
-      expect(sender.replacements, [oldTrack, null]);
-      expect(sender.replacements, isNot(contains(newTrack)));
-      expect(oldTrack.stopCount, 0);
+      expect(oldTrack.stopCount, 1);
+      expect(mute.values.last, (false, newTrack));
+      expect(mute.physicalMuted, isFalse);
+      expect(session.state.phase, VoicePhase.live);
 
       oldMute.complete();
-      await Future.wait([muting, disabling, enabling]);
+      await muting;
+      await _flush();
 
-      expect(sender.replacements, [oldTrack, null, newTrack]);
-      expect(oldTrack.stopCount, 1);
       expect(mute.values.last, (false, newTrack));
       expect(mute.physicalMuted, isFalse);
       expect(session.state.phase, VoicePhase.live);
     },
   );
 
-  test('reset uses the global mute barrier before a fresh attach', () async {
+  test(
+    'late old clear reapplies a replacement track on the same sender',
+    () async {
+      final oldTrack = _FakeTrack('audio');
+      final newTrack = _FakeTrack('audio');
+      userMedia.enqueueStream(_FakeStream([oldTrack]));
+      userMedia.enqueueStream(_FakeStream([newTrack]));
+      await session.enable();
+      final oldClear = _Deferred<void>();
+      sender.onReplace = (value) =>
+          value == null ? oldClear.future : Future<void>.value();
+
+      await session.disable().timeout(const Duration(milliseconds: 200));
+      await session.enable();
+      expect(sender.physicalTrack, same(newTrack));
+
+      oldClear.complete();
+      await _flush();
+
+      expect(sender.replacements.last, same(newTrack));
+      expect(sender.physicalTrack, same(newTrack));
+      expect(session.track, same(newTrack));
+    },
+  );
+
+  test('late old clear never targets a replacement sender', () async {
     final oldTrack = _FakeTrack('audio');
     final newTrack = _FakeTrack('audio');
     userMedia.enqueueStream(_FakeStream([oldTrack]));
     userMedia.enqueueStream(_FakeStream([newTrack]));
     await session.enable();
-    final oldMute = _Deferred<void>();
-    mute.onCall = (muted, track) => muted && identical(track, oldTrack)
-        ? oldMute.future
-        : Future<void>.value();
+    final oldClear = _Deferred<void>();
+    sender.onReplace = (value) =>
+        value == null ? oldClear.future : Future<void>.value();
 
-    final muting = session.setMuted(true);
-    await _flush();
-    final resetting = session.reset();
-    final enabling = session.enable();
-    await _flush();
+    await session.disable().timeout(const Duration(milliseconds: 200));
+    final replacementSender = _FakeSender();
+    session.bindSender(replacementSender);
+    await session.enable();
 
     expect(sender.replacements, [oldTrack, null]);
-    expect(oldTrack.stopCount, 0);
+    expect(replacementSender.replacements, [newTrack]);
 
-    oldMute.complete();
-    await Future.wait([muting, resetting, enabling]);
+    oldClear.complete();
+    await _flush();
 
-    expect(sender.replacements.last, newTrack);
-    expect(oldTrack.stopCount, 1);
-    expect(mute.values.last, (false, newTrack));
-    expect(mute.physicalMuted, isFalse);
+    expect(replacementSender.replacements, [newTrack]);
+    expect(session.track, same(newTrack));
     expect(session.state.phase, VoicePhase.live);
   });
 
   test(
-    'dispose waits the global mute barrier before stopping tracks',
+    'dispose stops immediately, is bounded, and remains idempotent',
     () async {
       final track = _FakeTrack('audio');
-      userMedia.enqueueStream(_FakeStream([track]));
+      final stream = _FakeStream([track]);
+      userMedia.enqueueStream(stream);
       await session.enable();
       final oldMute = _Deferred<void>();
+      final oldClear = _Deferred<void>();
       mute.onCall = (muted, _) => muted ? oldMute.future : Future<void>.value();
+      sender.onReplace = (value) =>
+          value == null ? oldClear.future : Future<void>.value();
 
-      final muting = session.setMuted(true);
+      unawaited(session.setMuted(true));
       await _flush();
-      var disposeSettled = false;
-      final disposing = session.dispose().then((_) => disposeSettled = true);
+      final first = session.dispose();
+      final second = session.dispose();
       await _flush();
 
-      expect(sender.replacements.last, isNull);
-      expect(track.stopCount, 0);
-      expect(disposeSettled, isFalse);
-
-      oldMute.complete();
-      await Future.wait([muting, disposing]);
-
+      expect(identical(first, second), isTrue);
       expect(track.stopCount, 1);
+      expect(stream.disposeCount, 1);
+      await first.timeout(const Duration(milliseconds: 200));
       expect(session.state.phase, VoicePhase.off);
     },
   );
@@ -509,7 +537,7 @@ void main() {
     await _flush();
 
     expect(sender.replacements.last, isNull);
-    expect(track.stopCount, 0);
+    expect(track.stopCount, 1);
 
     clear.complete();
     await enabling;
@@ -538,6 +566,28 @@ void main() {
     expect(session.state.phase, VoicePhase.off);
     expect(track.stopCount, 1);
   });
+
+  test(
+    'stopping one track cannot delay other tracks or stream disposal',
+    () async {
+      final blockedStop = _Deferred<void>();
+      final first = _FakeTrack('audio', stopGate: blockedStop.future);
+      final second = _FakeTrack('video');
+      final stream = _FakeStream([first, second]);
+      userMedia.enqueueStream(stream);
+      await session.enable();
+
+      final disabling = session.disable();
+      await _flush();
+
+      expect(first.stopCount, 1);
+      expect(second.stopCount, 1);
+      expect(stream.disposeCount, 1);
+
+      blockedStop.complete();
+      await disabling;
+    },
+  );
 
   test('stream dispose failure does not block safe cleanup', () async {
     final track = _FakeTrack('audio');
@@ -627,6 +677,7 @@ class _MuteFake {
 class _FakeSender implements RTCRtpSender {
   final replacements = <MediaStreamTrack?>[];
   Future<void> Function(MediaStreamTrack? track)? onReplace;
+  MediaStreamTrack? physicalTrack;
   bool failNonNull = false;
 
   @override
@@ -634,6 +685,7 @@ class _FakeSender implements RTCRtpSender {
     replacements.add(track);
     if (failNonNull && track != null) throw StateError('raw sender failure');
     await onReplace?.call(track);
+    physicalTrack = track;
   }
 
   @override
@@ -641,11 +693,12 @@ class _FakeSender implements RTCRtpSender {
 }
 
 class _FakeTrack implements MediaStreamTrack {
-  _FakeTrack(this.kind, {this.onStop});
+  _FakeTrack(this.kind, {this.onStop, this.stopGate});
 
   @override
   final String kind;
   final void Function()? onStop;
+  final Future<void>? stopGate;
   int stopCount = 0;
   bool _enabled = true;
 
@@ -664,6 +717,7 @@ class _FakeTrack implements MediaStreamTrack {
   Future<void> stop() async {
     stopCount += 1;
     onStop?.call();
+    await stopGate;
   }
 
   void end() => onEnded?.call();

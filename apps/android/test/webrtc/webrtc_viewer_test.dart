@@ -472,6 +472,43 @@ void main() {
     },
   );
 
+  test(
+    'reset settles after immediate capture stop with hung voice barriers',
+    () async {
+      await viewer.dispose();
+      final microphone = _FakeTrack('audio');
+      final stream = _FakeStream('microphone', tracks: [microphone]);
+      final hungMute = Completer<void>();
+      viewer = WebRtcViewer(
+        peerFactory: (_, _) async => peer,
+        rendererBinding: renderer,
+        setTrackVolume: volume.call,
+        localVoiceCleanupTimeout: const Duration(milliseconds: 20),
+        getUserMedia: (_) async => stream,
+        setMicrophoneMute: (muted, track) =>
+            muted ? hungMute.future : Future<void>.value(),
+      );
+
+      await viewer.initialize(const []);
+      await viewer.enableMicrophone();
+      final sender = peer.addedTransceivers[3].sender as _FakeSender;
+      final hungClear = Completer<void>();
+      sender.onReplace = (track) =>
+          track == null ? hungClear.future : Future<void>.value();
+      unawaited(viewer.setMicrophoneMuted(true));
+      await _flushMicrotasks();
+
+      final resetting = viewer.resetSession();
+      await _flushMicrotasks();
+
+      expect(microphone.stopCount, 1);
+      expect(stream.disposeCount, 1);
+      await resetting.timeout(const Duration(milliseconds: 200));
+      expect(viewer.localVoiceState.phase, VoicePhase.off);
+      expect(peer.closed, isTrue);
+    },
+  );
+
   test('routes only exact movie video and host voice transceivers', () async {
     await viewer.initialize(const []);
     final movieVideo = _FakeTrack('video');
@@ -1060,10 +1097,12 @@ class _FakeSender implements RTCRtpSender {
   @override
   final String senderId;
   final replacements = <MediaStreamTrack?>[];
+  Future<void> Function(MediaStreamTrack? track)? onReplace;
 
   @override
   Future<void> replaceTrack(MediaStreamTrack? track) async {
     replacements.add(track);
+    await onReplace?.call(track);
   }
 
   @override
@@ -1101,6 +1140,7 @@ class _FakeStream extends MediaStream {
   _FakeStream(String id, {this.tracks = const []}) : super(id, 'remote');
 
   final List<MediaStreamTrack> tracks;
+  int disposeCount = 0;
 
   @override
   List<MediaStreamTrack> getTracks() => tracks;
@@ -1112,6 +1152,11 @@ class _FakeStream extends MediaStream {
   @override
   List<MediaStreamTrack> getVideoTracks() =>
       tracks.where((track) => track.kind == 'video').toList();
+
+  @override
+  Future<void> dispose() async {
+    disposeCount += 1;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

@@ -21,6 +21,7 @@ class WebRtcViewer {
     UserMediaGetter? getUserMedia,
     MicrophoneMuteSetter? setMicrophoneMute,
     PermissionFailureClassifier? isPermissionFailure,
+    Duration localVoiceCleanupTimeout = const Duration(milliseconds: 750),
   }) : _peerFactory = peerFactory ?? createPluginViewerPeer,
        _rendererBinding = rendererBinding ?? PluginViewerRenderer(),
        _setTrackVolume = setTrackVolume ?? Helper.setVolume {
@@ -28,6 +29,7 @@ class WebRtcViewer {
       getUserMedia: getUserMedia ?? getPluginUserMedia,
       setMicrophoneMute: setMicrophoneMute ?? setPluginMicrophoneMute,
       isPermissionFailure: isPermissionFailure ?? isPluginPermissionFailure,
+      cleanupTimeout: localVoiceCleanupTimeout,
       onState: (state) {
         if (!_localVoiceStates.isClosed) _localVoiceStates.add(state);
       },
