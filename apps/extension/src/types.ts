@@ -2,6 +2,7 @@ import type { PlaybackCommand, PlaybackState } from '@watch-together/protocol';
 
 export interface StartCaptureMessage {
   type: 'START_CAPTURE';
+  sessionNonce: string;
   streamId: string;
   roomId: string;
   hostToken: string;
@@ -11,6 +12,7 @@ export interface StartCaptureMessage {
 
 export interface StopCaptureMessage {
   type: 'STOP_CAPTURE';
+  sessionNonce: string;
 }
 
 export interface PlaybackCommandMessage {
@@ -31,6 +33,29 @@ export interface PlayerAvailabilityMessage {
 export interface CaptureEndedMessage {
   type: 'CAPTURE_ENDED';
   reason: 'track-ended' | 'source-unavailable' | 'connection-failed';
+}
+
+export type VoicePhase = 'off' | 'requesting' | 'live' | 'muted' | 'denied' | 'unavailable';
+
+export interface SetHostVoiceMessage {
+  type: 'SET_HOST_VOICE';
+  sessionNonce: string;
+  action: 'enable' | 'mute' | 'unmute' | 'disable';
+}
+
+export interface SetViewerVoiceVolumeMessage {
+  type: 'SET_VIEWER_VOICE_VOLUME';
+  sessionNonce: string;
+  volume: number;
+}
+
+export interface VoiceStatusMessage {
+  type: 'VOICE_STATUS';
+  localPhase: VoicePhase;
+  remoteEnabled: boolean;
+  remoteMuted: boolean;
+  remoteVolume: number;
+  error?: string;
 }
 
 export interface PlaybackObservation {
@@ -61,6 +86,7 @@ export interface ConnectionStatusMessage {
 
 export interface SessionState {
   roomId: string;
+  sessionNonce: string;
   hostToken: string;
   inviteUrl: string;
   androidInviteUrl: string;
@@ -68,16 +94,27 @@ export interface SessionState {
   captureTabId: number;
   lastStatus?: ConnectionStatusMessage;
   lastPlayback?: PlaybackState;
+  lastVoice?: VoiceStatusMessage;
 }
 
-export type OffscreenMessage = StartCaptureMessage | StopCaptureMessage;
+export type OffscreenMessage =
+  | StartCaptureMessage
+  | StopCaptureMessage
+  | SetHostVoiceMessage
+  | SetViewerVoiceVolumeMessage;
 export type ContentMessage = PlaybackCommandMessage;
 export type FromContentMessage = PlaybackStateFromContentMessage | PlayerAvailabilityMessage;
-export type FromOffscreenMessage =
+export interface SessionBoundMessage {
+  sessionNonce: string;
+}
+
+export type FromOffscreenMessage = SessionBoundMessage & (
   | ConnectionStatusMessage
   | PlaybackStateMessage
   | PlaybackCommandMessage
-  | CaptureEndedMessage;
+  | CaptureEndedMessage
+  | VoiceStatusMessage
+);
 
 export interface TurnCredentials {
   username: string;

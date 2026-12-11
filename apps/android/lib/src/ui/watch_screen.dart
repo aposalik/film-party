@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import '../../models/voice_state.dart';
 import '../controller/watch_controller.dart';
 import '../protocol/protocol.dart';
+import 'voice_controls.dart';
 
 class WatchScreen extends StatefulWidget {
   const WatchScreen({
@@ -32,6 +34,7 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_refresh);
     _lastSeenChatCount = widget.controller.chat.length;
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted &&
@@ -41,13 +44,32 @@ class _WatchScreenState extends State<WatchScreen> {
     });
   }
 
-  Future<void> _toggleFullscreen() async {
-    _fullscreen = !_fullscreen;
-    _showFullscreenOverlay = true;
-    await SystemChrome.setEnabledSystemUIMode(
-      _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
-    );
+  @override
+  void didUpdateWidget(covariant WatchScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.controller, widget.controller)) return;
+    oldWidget.controller.removeListener(_refresh);
+    widget.controller.addListener(_refresh);
+    _lastSeenChatCount = widget.controller.chat.length;
+  }
+
+  void _refresh() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleFullscreen() async {
+    if (!mounted) return;
+    setState(() {
+      _fullscreen = !_fullscreen;
+      _showFullscreenOverlay = true;
+    });
+    try {
+      await SystemChrome.setEnabledSystemUIMode(
+        _fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      );
+    } catch (_) {
+      // System UI may be detached in widget tests or during shutdown.
+    }
   }
 
   void _openChatDrawer() {
@@ -59,6 +81,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_refresh);
     _clock?.cancel();
     _chat.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -76,8 +99,6 @@ class _WatchScreenState extends State<WatchScreen> {
       0,
       99,
     );
-    final showHeaderTitle = MediaQuery.sizeOf(context).width >= 600;
-
     return Scaffold(
       key: _scaffoldKey,
       backgroundColor: Colors.black,
@@ -85,31 +106,33 @@ class _WatchScreenState extends State<WatchScreen> {
           ? null
           : AppBar(
               titleSpacing: 16,
-              title: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: controller.phase == WatchPhase.watching
-                          ? const Color(0xff34d399)
-                          : const Color(0xfffbbf24),
-                    ),
-                  ),
-                  if (showHeaderTitle) ...[
-                    const SizedBox(width: 10),
-                    const Text(
-                      'Watch Together',
-                      key: Key('watchHeaderTitle'),
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
+              title: LayoutBuilder(
+                builder: (context, constraints) => Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: controller.phase == WatchPhase.watching
+                            ? const Color(0xff34d399)
+                            : const Color(0xfffbbf24),
                       ),
                     ),
+                    if (constraints.maxWidth >= 180) ...[
+                      const SizedBox(width: 10),
+                      const Text(
+                        'Watch Together',
+                        key: Key('watchHeaderTitle'),
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
               actions: [
                 _StatusBadge(
@@ -281,6 +304,57 @@ class _VideoPane extends StatelessWidget {
               ),
             ),
           ),
+        if (fullscreen &&
+            (controller.localVoiceState.phase == VoicePhase.live ||
+                controller.localVoiceState.phase == VoicePhase.muted))
+          Positioned(
+            left: 12,
+            bottom: 12,
+            child: Semantics(
+              liveRegion: true,
+              label: controller.localVoiceState.phase == VoicePhase.live
+                  ? 'Mikrofon açık'
+                  : 'Mikrofon sessiz',
+              child: Container(
+                key: const Key('fullscreenMicIndicator'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xff10141f).withValues(alpha: 0.88),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: const Color(0xff7c9cff).withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      controller.localVoiceState.phase == VoicePhase.live
+                          ? Icons.mic_rounded
+                          : Icons.mic_off_rounded,
+                      size: 16,
+                      color: controller.localVoiceState.phase == VoicePhase.live
+                          ? const Color(0xff34d399)
+                          : const Color(0xfffbbf24),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      controller.localVoiceState.phase == VoicePhase.live
+                          ? 'Mikrofon açık'
+                          : 'Mikrofon sessiz',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         AnimatedOpacity(
           opacity: showOverlay ? 1.0 : 0.0,
           duration: const Duration(milliseconds: 200),
@@ -334,31 +408,22 @@ class _Controls extends StatelessWidget {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Text(
-                    _format(position),
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  Expanded(
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 3.5,
-                        thumbShape: const RoundSliderThumbShape(
-                          enabledThumbRadius: 6.5,
-                        ),
-                        overlayShape: const RoundSliderOverlayShape(
-                          overlayRadius: 14,
-                        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      _format(position),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
+                    ),
+                    Expanded(
                       child: Slider(
                         key: const Key('timeline'),
                         value: value.clamp(0, max),
@@ -373,83 +438,82 @@ class _Controls extends StatelessWidget {
                             : null,
                       ),
                     ),
-                  ),
-                  Text(
-                    durationMs == null
-                        ? '--:--'
-                        : _format(Duration(milliseconds: durationMs)),
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: Colors.white.withValues(alpha: 0.7),
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  IconButton(
-                    tooltip: '10 saniye geri',
-                    onPressed: controller.canControl
-                        ? () => controller.seek(
-                            position - const Duration(seconds: 10),
-                          )
-                        : null,
-                    icon: const Icon(Icons.replay_10_rounded, size: 28),
-                  ),
-                  const SizedBox(width: 16),
-                  FilledButton.tonalIcon(
-                    key: const Key('playPauseButton'),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
-                        vertical: 14,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(999),
+                    Text(
+                      durationMs == null
+                          ? '--:--'
+                          : _format(Duration(milliseconds: durationMs)),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: Colors.white.withValues(alpha: 0.7),
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
-                    onPressed: controller.canControl
-                        ? controller.playPause
-                        : null,
-                    icon: Icon(
-                      isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 26,
-                    ),
-                    label: Text(
-                      isPlaying ? 'Duraklat' : 'Oynat',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  IconButton(
-                    tooltip: '10 saniye ileri',
-                    onPressed: controller.canControl
-                        ? () => controller.seek(
-                            position + const Duration(seconds: 10),
-                          )
-                        : null,
-                    icon: const Icon(Icons.forward_10_rounded, size: 28),
-                  ),
-                ],
-              ),
-              if (controller.errorMessage != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: Text(
-                    controller.errorMessage!,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                      fontSize: 12.5,
-                    ),
-                  ),
+                  ],
                 ),
-            ],
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      tooltip: '10 saniye geri',
+                      onPressed: controller.canControl
+                          ? () => controller.seek(
+                              position - const Duration(seconds: 10),
+                            )
+                          : null,
+                      icon: const Icon(Icons.replay_10_rounded, size: 26),
+                    ),
+                    const SizedBox(width: 12),
+                    FilledButton.tonalIcon(
+                      key: const Key('playPauseButton'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                      onPressed: controller.canControl
+                          ? controller.playPause
+                          : null,
+                      icon: Icon(
+                        isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 24,
+                      ),
+                      label: Text(
+                        isPlaying ? 'Duraklat' : 'Oynat',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    IconButton(
+                      tooltip: '10 saniye ileri',
+                      onPressed: controller.canControl
+                          ? () => controller.seek(
+                              position + const Duration(seconds: 10),
+                            )
+                          : null,
+                      icon: const Icon(Icons.forward_10_rounded, size: 26),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                VoiceControls(controller: controller),
+                if (controller.errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      controller.errorMessage!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

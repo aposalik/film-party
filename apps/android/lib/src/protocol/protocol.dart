@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../../models/voice_state.dart';
+
 enum ActorRole { host, viewer }
 
 enum PlaybackStatus { idle, playing, paused, seeking, ended }
@@ -167,6 +169,18 @@ class PlaybackCommandEvent extends ServerEvent {
   final Map<String, dynamic> command;
 }
 
+class VoiceStateEvent extends ServerEvent {
+  const VoiceStateEvent(
+    super.eventId,
+    super.sentAt, {
+    required this.from,
+    required this.state,
+  });
+
+  final ActorRole from;
+  final VoiceState state;
+}
+
 class ChatMessage extends ServerEvent {
   const ChatMessage(
     super.eventId,
@@ -206,6 +220,8 @@ ServerEvent decodeServerEvent(Object? raw) {
     throw const ProtocolException('Invalid protocol envelope');
   }
   final type = _string(root, 'type');
+  if (type == 'voice.state') return _decodeVoiceStateEvent(root);
+
   final id = _string(root, 'eventId');
   final sentAt = DateTime.parse(_string(root, 'sentAt'));
   final payload = _map(root, 'payload');
@@ -270,6 +286,90 @@ ServerEvent decodeServerEvent(Object? raw) {
   };
 }
 
+VoiceStateEvent _decodeVoiceStateEvent(Map<String, dynamic> root) {
+  if (!_hasExactKeys(root, const {
+    'protocolVersion',
+    'eventId',
+    'sentAt',
+    'type',
+    'payload',
+  })) {
+    throw const ProtocolException('Invalid voice.state envelope');
+  }
+
+  final eventId = _parseVoiceEventId(_string(root, 'eventId'));
+  final sentAt = _parseVoiceSentAt(_string(root, 'sentAt'));
+  final payload = _map(root, 'payload');
+  if (!_hasExactKeys(payload, const {'from', 'enabled', 'muted'})) {
+    throw const ProtocolException('Invalid voice.state payload');
+  }
+
+  final from = switch (payload['from']) {
+    'host' => ActorRole.host,
+    'viewer' => ActorRole.viewer,
+    _ => throw const ProtocolException('Invalid voice.state sender'),
+  };
+  final enabled = _bool(payload, 'enabled');
+  final muted = _bool(payload, 'muted');
+  if (!enabled && muted) {
+    throw const ProtocolException('Disabled voice cannot be muted');
+  }
+
+  return VoiceStateEvent(
+    eventId,
+    sentAt,
+    from: from,
+    state: VoiceState.fromWire(enabled: enabled, muted: muted),
+  );
+}
+
+final RegExp _sharedUuid = RegExp(
+  r'^(?:'
+  r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-'
+  r'[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
+  r'|00000000-0000-0000-0000-000000000000'
+  r'|ffffffff-ffff-ffff-ffff-ffffffffffff)$',
+);
+
+String _parseVoiceEventId(String value) {
+  if (!_sharedUuid.hasMatch(value)) {
+    throw const ProtocolException('Invalid voice.state eventId');
+  }
+  return value;
+}
+
+final RegExp _voiceUtcDateTime = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$',
+);
+
+DateTime _parseVoiceSentAt(String value) {
+  final match = _voiceUtcDateTime.firstMatch(value);
+  if (match == null) {
+    throw const ProtocolException('Invalid voice.state sentAt');
+  }
+
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  if (month < 1 || month > 12 || day < 1 || day > _daysInMonth(year, month)) {
+    throw const ProtocolException('Invalid voice.state sentAt');
+  }
+
+  return DateTime.parse(value);
+}
+
+int _daysInMonth(int year, int month) => switch (month) {
+  2 => _isLeapYear(year) ? 29 : 28,
+  4 || 6 || 9 || 11 => 30,
+  _ => 31,
+};
+
+bool _isLeapYear(int year) =>
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+
+bool _hasExactKeys(Map<String, dynamic> value, Set<String> expected) =>
+    value.length == expected.length && value.keys.every(expected.contains);
+
 Map<String, dynamic> clientEnvelope(
   String type,
   Map<String, dynamic> payload,
@@ -286,7 +386,13 @@ Map<String, dynamic> clientEnvelope(
 Map<String, dynamic> _map(Map<String, dynamic> json, String key) {
   final value = json[key];
   if (value is Map<String, dynamic>) return value;
-  if (value is Map) return Map<String, dynamic>.from(value);
+  if (value is Map) {
+    try {
+      return Map<String, dynamic>.from(value);
+    } on Object {
+      throw ProtocolException('Invalid $key');
+    }
+  }
   throw ProtocolException('Invalid $key');
 }
 

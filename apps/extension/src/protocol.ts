@@ -1,23 +1,15 @@
-import type { ClientMessage, PlaybackState, ServerMessage } from '@watch-together/protocol';
+import {
+  ServerMessageSchema,
+  type ClientMessage,
+  type PlaybackState,
+  type ServerMessage,
+} from '@watch-together/protocol';
 
 export type ClientMessageType = ClientMessage['type'];
 export type ClientPayload<Type extends ClientMessageType> = Extract<
   ClientMessage,
   { type: Type }
 >['payload'];
-
-const SERVER_MESSAGE_TYPES = new Set<ServerMessage['type']>([
-  'session.authenticated',
-  'presence.snapshot',
-  'signal.offer',
-  'signal.answer',
-  'signal.ice',
-  'playback.command',
-  'playback.state',
-  'chat.message',
-  'room.ended',
-  'error.protocol',
-]);
 
 export function createEnvelope<Type extends ClientMessageType>(
   type: Type,
@@ -33,21 +25,11 @@ export function createEnvelope<Type extends ClientMessageType>(
 }
 
 export function parseServerMessage(raw: string): ServerMessage {
-  const value: unknown = JSON.parse(raw);
-  if (!value || typeof value !== 'object') throw new Error('Invalid server message');
-  const envelope = value as Record<string, unknown>;
-  if (
-    envelope['protocolVersion'] !== 1 ||
-    typeof envelope['eventId'] !== 'string' ||
-    typeof envelope['sentAt'] !== 'string' ||
-    typeof envelope['type'] !== 'string' ||
-    !SERVER_MESSAGE_TYPES.has(envelope['type'] as ServerMessage['type']) ||
-    !envelope['payload'] ||
-    typeof envelope['payload'] !== 'object'
-  ) {
+  try {
+    return ServerMessageSchema.parse(JSON.parse(raw));
+  } catch {
     throw new Error('Invalid server message');
   }
-  return value as ServerMessage;
 }
 
 export function normalizeBackendUrl(raw: string): string {

@@ -550,6 +550,97 @@ describe('room WebSocket sessions', () => {
     ).toBe(false);
   });
 
+  it('relays role-stamped voice state only to the opposite server socket', async () => {
+    const registry = new ConnectionRegistry();
+    const sendSpy = vi.spyOn(registry, 'send');
+    const broadcastSpy = vi.spyOn(registry, 'broadcast');
+    const app = await appForTest({ registry });
+    const room = await createRoom(app);
+    const viewer = await joinRoom(app, room);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const viewerSocket = await connect(app, room.roomId);
+    const hostPresence = nextServerMessages(hostSocket);
+    await authenticate(viewerSocket, viewer.viewerToken);
+    await hostPresence;
+    const hostServerSocket = registry.get(room.roomId, 'host');
+    const viewerServerSocket = registry.get(room.roomId, 'viewer');
+    expect(hostServerSocket).toBeDefined();
+    expect(viewerServerSocket).toBeDefined();
+
+    sendSpy.mockClear();
+    broadcastSpy.mockClear();
+    const stateOnViewer = nextServerMessages(viewerSocket);
+    hostSocket.send(
+      JSON.stringify(clientMessage('voice.state', { enabled: true, muted: false })),
+    );
+    expect((await stateOnViewer)[0]).toMatchObject({
+      type: 'voice.state',
+      payload: { from: 'host', enabled: true, muted: false },
+    });
+    expect(sendSpy.mock.calls.filter(([, message]) => message.type === 'voice.state')).toEqual([
+      [viewerServerSocket, expect.objectContaining({ type: 'voice.state' })],
+    ]);
+    expect(broadcastSpy.mock.calls.some(([, message]) => message.type === 'voice.state')).toBe(
+      false,
+    );
+
+    sendSpy.mockClear();
+    const stateOnHost = nextServerMessages(hostSocket);
+    viewerSocket.send(
+      JSON.stringify(clientMessage('voice.state', { enabled: true, muted: true })),
+    );
+    expect((await stateOnHost)[0]).toMatchObject({
+      type: 'voice.state',
+      payload: { from: 'viewer', enabled: true, muted: true },
+    });
+    expect(sendSpy.mock.calls.filter(([, message]) => message.type === 'voice.state')).toEqual([
+      [hostServerSocket, expect.objectContaining({ type: 'voice.state' })],
+    ]);
+  });
+
+  it('returns PEER_UNAVAILABLE when a voice state peer is absent', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const hostSocket = await connect(app, room.roomId);
+    await authenticate(hostSocket, room.hostToken);
+    const response = nextServerMessages(hostSocket);
+
+    hostSocket.send(
+      JSON.stringify(clientMessage('voice.state', { enabled: true, muted: false })),
+    );
+
+    expect((await response)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'PEER_UNAVAILABLE', message: 'Peer unavailable' },
+    });
+  });
+
+  it('rejects a client voice state that tries to spoof the authenticated role', async () => {
+    const app = await appForTest();
+    const room = await createRoom(app);
+    const socket = await connect(app, room.roomId);
+    await authenticate(socket, room.hostToken);
+    const response = nextServerMessages(socket);
+    const closed = nextClose(socket);
+
+    socket.send(
+      JSON.stringify({
+        protocolVersion: 1,
+        eventId: randomUUID(),
+        sentAt: TEST_NOW.toISOString(),
+        type: 'voice.state',
+        payload: { from: 'viewer', enabled: true, muted: false },
+      }),
+    );
+
+    expect((await response)[0]).toMatchObject({
+      type: 'error.protocol',
+      payload: { code: 'INVALID_MESSAGE', message: 'Protocol error' },
+    });
+    expect(await closed).toEqual({ code: 4400, reason: 'Invalid message' });
+  });
+
   it('returns PEER_UNAVAILABLE without echoing signaling payload when the peer is absent', async () => {
     const app = await appForTest();
     const room = await createRoom(app);

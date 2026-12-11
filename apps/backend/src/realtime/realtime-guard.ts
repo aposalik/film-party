@@ -19,6 +19,7 @@ export interface RealtimeGuardConfig {
   framePerRoom: TokenBucketLimit;
   frameGlobal: TokenBucketLimit;
   signalingPerSocket: TokenBucketLimit;
+  voicePerSocket: TokenBucketLimit;
   chatPerSocket: TokenBucketLimit;
   playbackPerSocket: TokenBucketLimit;
 }
@@ -42,6 +43,7 @@ function cloneConfig(config: RealtimeGuardConfig): RealtimeGuardConfig {
     framePerRoom: cloneLimit(config.framePerRoom),
     frameGlobal: cloneLimit(config.frameGlobal),
     signalingPerSocket: cloneLimit(config.signalingPerSocket),
+    voicePerSocket: cloneLimit(config.voicePerSocket),
     chatPerSocket: cloneLimit(config.chatPerSocket),
     playbackPerSocket: cloneLimit(config.playbackPerSocket),
   };
@@ -53,6 +55,7 @@ function deepFreezeConfig(config: RealtimeGuardConfig): RealtimeGuardConfig {
     config.framePerRoom,
     config.frameGlobal,
     config.signalingPerSocket,
+    config.voicePerSocket,
     config.chatPerSocket,
     config.playbackPerSocket,
   ]) {
@@ -87,6 +90,10 @@ export const DEFAULT_REALTIME_GUARD_CONFIG: RealtimeGuardConfig = deepFreezeConf
   signalingPerSocket: {
     messages: { capacity: 128, refillPerSecond: 32 },
     bytes: { capacity: 4.5 * MEBIBYTE, refillPerSecond: 1.25 * MEBIBYTE },
+  },
+  voicePerSocket: {
+    messages: { capacity: 12, refillPerSecond: 2 },
+    bytes: { capacity: 32 * 1024, refillPerSecond: 4 * 1024 },
   },
   chatPerSocket: {
     messages: { capacity: 20, refillPerSecond: 2 },
@@ -144,6 +151,7 @@ class DualTokenBucket {
 interface SocketRateState {
   frame: DualTokenBucket;
   signaling: DualTokenBucket;
+  voice: DualTokenBucket;
   chat: DualTokenBucket;
   playback: DualTokenBucket;
 }
@@ -193,6 +201,7 @@ export class RealtimeGuard {
     assertBucket(this.#config.framePerRoom, 'framePerRoom');
     assertBucket(this.#config.frameGlobal, 'frameGlobal');
     assertBucket(this.#config.signalingPerSocket, 'signalingPerSocket');
+    assertBucket(this.#config.voicePerSocket, 'voicePerSocket');
     assertBucket(this.#config.chatPerSocket, 'chatPerSocket');
     assertBucket(this.#config.playbackPerSocket, 'playbackPerSocket');
     this.#globalFrame = new DualTokenBucket(this.#config.frameGlobal, this.#nowMs());
@@ -215,6 +224,7 @@ export class RealtimeGuard {
     this.#socketRates.set(socket, {
       frame: new DualTokenBucket(this.#config.framePerSocket, nowMs),
       signaling: new DualTokenBucket(this.#config.signalingPerSocket, nowMs),
+      voice: new DualTokenBucket(this.#config.voicePerSocket, nowMs),
       chat: new DualTokenBucket(this.#config.chatPerSocket, nowMs),
       playback: new DualTokenBucket(this.#config.playbackPerSocket, nowMs),
     });
@@ -300,6 +310,8 @@ export class RealtimeGuard {
       case 'signal.answer':
       case 'signal.ice':
         return state.signaling;
+      case 'voice.state':
+        return state.voice;
       case 'chat.send':
         return state.chat;
       case 'playback.command':

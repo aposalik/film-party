@@ -169,6 +169,36 @@ describe('ClientMessageSchema', () => {
     ).toThrow();
   });
 
+  it('parses a valid voice.state message', () => {
+    const message = {
+      ...base,
+      type: 'voice.state' as const,
+      payload: { enabled: true, muted: false },
+    };
+
+    expect(ClientMessageSchema.parse(message)).toEqual(message);
+  });
+
+  it('rejects extra voice.state fields', () => {
+    expect(() =>
+      ClientMessageSchema.parse({
+        ...base,
+        type: 'voice.state',
+        payload: { enabled: true, muted: false, deviceLabel: 'Built-in Microphone' },
+      }),
+    ).toThrow();
+  });
+
+  it('rejects muted voice when the microphone is disabled', () => {
+    expect(() =>
+      ClientMessageSchema.parse({
+        ...base,
+        type: 'voice.state',
+        payload: { enabled: false, muted: true },
+      }),
+    ).toThrow();
+  });
+
   it('rejects unknown top-level fields', () => {
     expect(() => ClientMessageSchema.parse({ ...validPlaybackCommand, unexpected: true })).toThrow();
   });
@@ -184,6 +214,16 @@ describe('ClientMessageSchema', () => {
 });
 
 describe('ServerMessageSchema', () => {
+  it('parses a role-stamped voice.state message', () => {
+    const message = {
+      ...base,
+      type: 'voice.state' as const,
+      payload: { from: 'host' as const, enabled: true, muted: true },
+    };
+
+    expect(ServerMessageSchema.parse(message)).toEqual(message);
+  });
+
   it.each(['signal.offer', 'signal.answer'] as const)(
     'enforces nonempty and maximum SDP bounds for %s',
     (type) => {

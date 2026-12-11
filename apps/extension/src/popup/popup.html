@@ -34,6 +34,22 @@
       #btn-copy { color: var(--ok); }
       .room-id { margin: 12px 0 5px; color: var(--accent); font-size: 9px; letter-spacing: .1em; }
       .invite-url { max-height: 58px; overflow: hidden; color: #666c66; font-size: 9px; overflow-wrap: anywhere; }
+      .voice { margin-top: 18px; padding: 14px; background: #111412; border: 1px solid #242824; }
+      .voice-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+      .voice h2 { margin: 0; font-size: 10px; letter-spacing: .12em; }
+      .mic-live { color: var(--ok); font-size: 8px; font-weight: 800; letter-spacing: .1em; }
+      .mic-live::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px rgba(185,243,107,.75); }
+      .voice-status { min-height: 36px; margin: 0 0 10px; color: #9a9e97; }
+      .voice-status[data-phase="live"] { color: var(--ok); }
+      .voice-status[data-phase="denied"], .voice-status[data-phase="unavailable"] { color: var(--danger); }
+      .voice-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .voice-actions button { margin: 0; }
+      #btn-voice-enable { grid-column: 1 / -1; }
+      #btn-voice-disable { color: var(--danger); }
+      .remote-voice { margin-top: 14px; padding-top: 12px; border-top: 1px solid #242824; }
+      .remote-status { margin: 0 0 8px; color: #9a9e97; font-size: 9px; }
+      .remote-status[data-muted="true"] { color: var(--accent); font-weight: 800; }
+      input[type="range"] { min-height: 28px; margin: 0; padding: 0; accent-color: var(--accent); }
       footer { margin-top: 18px; padding-top: 12px; color: #505550; border-top: 1px solid #242824; font-size: 8px; letter-spacing: .08em; }
     </style>
   </head>
@@ -50,6 +66,23 @@
     <button id="btn-copy" type="button" hidden>COPY ANDROID INVITE</button>
     <div id="room-id" class="room-id" hidden></div>
     <div id="invite-url" class="invite-url" hidden></div>
+    <section id="voice-section" class="voice" aria-labelledby="voice-heading" hidden>
+      <div class="voice-heading">
+        <h2 id="voice-heading">VOICE</h2>
+        <span id="mic-live" class="mic-live" hidden>MIC LIVE</span>
+      </div>
+      <p id="voice-status" class="voice-status" role="status" aria-live="polite">Microphone is off.</p>
+      <div class="voice-actions">
+        <button id="btn-voice-enable" type="button">ENABLE MICROPHONE</button>
+        <button id="btn-voice-mute" type="button" hidden>MUTE MICROPHONE</button>
+        <button id="btn-voice-disable" type="button" hidden>DISABLE MICROPHONE</button>
+      </div>
+      <div class="remote-voice">
+        <p id="remote-voice-status" class="remote-status">Android voice is off.</p>
+        <label for="remote-voice-volume">ANDROID VOICE VOLUME · <span id="remote-volume-value">100%</span></label>
+        <input id="remote-voice-volume" type="range" min="0" max="1" step="0.05" value="1" disabled />
+      </div>
+    </section>
     <footer>No recording · P2P first · TURN fallback</footer>
     <script type="module" src="popup.js"></script>
   </body>

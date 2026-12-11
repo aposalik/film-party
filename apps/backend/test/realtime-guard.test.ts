@@ -34,6 +34,7 @@ function config(overrides: Partial<RealtimeGuardConfig> = {}): RealtimeGuardConf
     framePerRoom: overrides.framePerRoom ?? bucket(100),
     frameGlobal: overrides.frameGlobal ?? bucket(100),
     signalingPerSocket: overrides.signalingPerSocket ?? bucket(100),
+    voicePerSocket: overrides.voicePerSocket ?? bucket(100),
     chatPerSocket: overrides.chatPerSocket ?? bucket(100),
     playbackPerSocket: overrides.playbackPerSocket ?? bucket(100),
   };
@@ -202,6 +203,35 @@ describe('RealtimeGuard sustained frame limits', () => {
 });
 
 describe('RealtimeGuard authenticated message limits', () => {
+  it('limits voice state through an independent zero-refill bucket', () => {
+    const { guard } = setup({
+      signalingPerSocket: bucket(1),
+      voicePerSocket: bucket(4),
+    });
+    const socket = fakeSocket();
+    admit(guard, socket, '192.0.2.1', 'room-a');
+
+    expect(guard.allowAuthenticated(socket, 'signal.offer', 100)).toBe(true);
+    for (let index = 0; index < 4; index += 1) {
+      expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(true);
+    }
+    expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(false);
+    expect(guard.allowAuthenticated(socket, 'signal.answer', 100)).toBe(false);
+  });
+
+  it('refills one voice state token per second with the injected clock', () => {
+    const { guard, advance } = setup({ voicePerSocket: bucket(1, 1) });
+    const socket = fakeSocket();
+    admit(guard, socket, '192.0.2.1', 'room-a');
+
+    expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(true);
+    expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(false);
+    advance(999);
+    expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(false);
+    advance(1);
+    expect(guard.allowAuthenticated(socket, 'voice.state', 100)).toBe(true);
+  });
+
   it.each([
     ['signal.offer', 'signalingPerSocket'],
     ['chat.send', 'chatPerSocket'],
